@@ -2,18 +2,28 @@
 """Один цикл генерации artframe: Pollinations API -> cover 480x320 -> current.jpg.
 
 Бесплатный API без ключа: https://image.pollinations.ai
+ВНИМАНИЕ: endpoint помечен Pollinations как deprecated; анонимно работает
+(проверено 2026-12-09: HTTP 200). Новый gen.pollinations.ai требует ключ
+(401 без него). Точка замены бэкенда — единственная функция fetch().
 Ответ НЕ гарантирует точный размер (на 960x640 может вернуть 940x627) —
 поэтому всё прогоняется через pipeline.cover.
 
+Защита от гонок (scheduler vs `artframe now`): весь цикл под flock на
+generate.lock, временный файл уникален (tempfile.mkstemp).
+Ошибки истории НЕ приводят к повторной генерации (экран уже обновлён).
+ARTFRAME_FAKE_SOURCE=/path/to/image.png — тестовый режим без сети.
+
 Запуск: python3 generate.py   (читает config.json рядом с собой)
-Код возврата: 0 = успех, 1 = все попытки исчерпаны (старая картинка остаётся на экране).
+Код возврата: 0 = успех (даже при warning истории), 1 = картинка не сгенерирована.
 """
+import fcntl
 import io
 import json
 import os
 import random
 import shutil
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -25,6 +35,7 @@ from pipeline import cover
 BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 CFG_PATH = os.path.join(BASE, "config.json")
 OUT_PATH = os.path.join(BASE, "current.jpg")
+LOCK_PATH = os.path.join(BASE, "generate.lock")
 
 API = "https://image.pollinations.ai/prompt/{prompt}"
 GEN_W, GEN_H = 960, 640      # просим 3:2, даунскейл x2 на панель — резкость
@@ -60,6 +71,10 @@ def validate(data: bytes, ctype: str) -> bytes:
 
 
 def fetch(prompt: str, model: str) -> bytes:
+    fake = os.environ.get("ARTFRAME_FAKE_SOURCE")
+    if fake:  # тестовый режим: локальный файл вместо сети
+        with open(fake, "rb") as f:
+            return validate(f.read(), "image/png")
     req = urllib.request.Request(
         build_url(prompt, model), headers={"User-Agent": "artframe/1.0"}
     )
@@ -76,11 +91,20 @@ def process(data: bytes) -> bytes:
 
 
 def write_atomic(data: bytes, path: str) -> None:
-    """Атомарная запись: viewer никогда не прочтёт половину файла."""
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    """Атомарная запись через УНИКАЛЬНЫЙ временный файл: параллельные
+    процессы (scheduler + `artframe now`) не могут испортить друг друга."""
+    d = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".current_", suffix=".jpg", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def prune_history(directory: str, count: int, max_mb: float) -> int:
@@ -116,14 +140,14 @@ def archive_history(cfg: dict) -> str | None:
         return None
     hist = os.path.join(BASE, "history")
     os.makedirs(hist, exist_ok=True)
-    name = time.strftime("%Y%m%d_%H%M%S") + f"_{random.randint(100, 999)}.jpg"
+    name = time.strftime("%Y%m%d_%H%M%S") + f"_{os.getpid()}_{random.randint(100, 999)}.jpg"
     dest = os.path.join(hist, name)
     shutil.copy2(OUT_PATH, dest)
     prune_history(hist, count, max_mb)
     return dest
 
 
-def main() -> int:
+def run_locked() -> int:
     cfg = load_cfg()
     last_err: Exception | None = None
     for attempt in range(1, ATTEMPTS + 1):
@@ -131,17 +155,34 @@ def main() -> int:
             data = fetch(cfg["prompt"], cfg.get("model", ""))
             write_atomic(process(data), OUT_PATH)
             print(f"ok: {OUT_PATH} ({len(data)} bytes source)", flush=True)
-            archived = archive_history(cfg)
-            if archived:
-                print(f"history: {archived}", flush=True)
-            return 0
+            break
         except Exception as e:  # сеть, 429, битый ответ — всё сюда
             last_err = e
             print(f"attempt {attempt}/{ATTEMPTS} failed: {e}", flush=True)
             if attempt < ATTEMPTS:
                 time.sleep(BACKOFF)
-    print(f"giving up, keeping previous image: {last_err}", file=sys.stderr, flush=True)
-    return 1
+    else:
+        print(f"giving up, keeping previous image: {last_err}", file=sys.stderr, flush=True)
+        return 1
+    # Ошибка истории — только warning: картинка уже на экране, повторная
+    # генерация (лишний запрос к API) не нужна.
+    try:
+        archived = archive_history(cfg)
+        if archived:
+            print(f"history: {archived}", flush=True)
+    except Exception as e:
+        print(f"warning: history failed: {e}", file=sys.stderr, flush=True)
+    return 0
+
+
+def main() -> int:
+    # Межпроцессный lock: scheduler.py и `artframe now` не пишут current.jpg одновременно.
+    with open(LOCK_PATH, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # блокирующий — второй процесс просто подождёт
+        try:
+            return run_locked()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 if __name__ == "__main__":

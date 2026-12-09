@@ -1,4 +1,5 @@
 current.jpg
-current.jpg.tmp
+.current_*.jpg
+generate.lock
 history/
 __pycache__/

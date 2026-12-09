@@ -1,0 +1,22 @@
+[Unit]
+Description=Artframe kiosk: Pollinations art on Nagibis screen (DP-2)
+After=systemd-user-sessions.service network-online.target
+Wants=network-online.target
+
+[Service]
+User=ltdigor
+PAMName=login
+TTYPath=/dev/tty8
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+Environment=XDG_SESSION_TYPE=wayland
+ExecStart=/home/ltdigor/artframe/run.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=graphical.target

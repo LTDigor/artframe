@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import sys
 import tempfile
@@ -62,6 +63,62 @@ class TestWriteAtomic(unittest.TestCase):
             with Image.open(path) as im:
                 self.assertEqual(im.size, (480, 320))
             self.assertFalse(os.path.exists(path + ".tmp"))
+
+
+class TestLockAndArchiveIsolation(unittest.TestCase):
+    """Запуски generate.py сабпроцессом с ARTFRAME_FAKE_SOURCE (без сети)."""
+
+    def setUp(self):
+        import subprocess
+        self.subprocess = subprocess
+        self.gen = str(Path(__file__).resolve().parent.parent / "generate.py")
+
+    @staticmethod
+    def noisy_png(path):
+        import random as rnd
+        r = rnd.Random(7)
+        raw = bytes(r.randrange(256) for _ in range(64 * 64 * 3))
+        Image.frombytes("RGB", (64, 64), raw).save(path, "PNG")
+
+    def env_for(self, td):
+        return dict(os.environ, ARTFRAME_BASE=td,
+                    ARTFRAME_FAKE_SOURCE=os.path.join(td, "src.png"))
+
+    def test_two_parallel_runs_both_succeed(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.noisy_png(os.path.join(td, "src.png"))
+            with open(os.path.join(td, "config.json"), "w") as f:
+                json.dump({"prompt": "x", "model": "",
+                           "history_count": 10, "history_max_mb": 512}, f)
+            env = self.env_for(td)
+            p1 = self.subprocess.Popen([sys.executable, self.gen], env=env,
+                                       stdout=self.subprocess.PIPE, text=True)
+            p2 = self.subprocess.Popen([sys.executable, self.gen], env=env,
+                                       stdout=self.subprocess.PIPE, text=True)
+            self.assertEqual(p1.wait(timeout=120), 0)
+            self.assertEqual(p2.wait(timeout=120), 0)
+            with Image.open(os.path.join(td, "current.jpg")) as im:
+                self.assertEqual(im.size, (480, 320))
+            self.assertEqual(len(os.listdir(os.path.join(td, "history"))), 2)
+            leftovers = [n for n in os.listdir(td) if n.startswith(".current_")]
+            self.assertEqual(leftovers, [])
+
+    def test_history_failure_does_not_fail_generation(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.noisy_png(os.path.join(td, "src.png"))
+            with open(os.path.join(td, "config.json"), "w") as f:
+                json.dump({"prompt": "x", "model": ""}, f)
+            hist = os.path.join(td, "history")
+            os.mkdir(hist)
+            os.chmod(hist, 0o500)  # r-x: shutil.copy2 упадёт (тесты не от root)
+            try:
+                r = self.subprocess.run([sys.executable, self.gen], env=self.env_for(td),
+                                        capture_output=True, text=True, timeout=120)
+            finally:
+                os.chmod(hist, 0o700)
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("warning: history failed", r.stderr)
+            self.assertTrue(os.path.exists(os.path.join(td, "current.jpg")))
 
 
 if __name__ == "__main__":
