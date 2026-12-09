@@ -59,26 +59,38 @@ PROVIDERS = ("auto", "pollinations", "local")
 def load_cfg() -> dict:
     with open(CFG_PATH) as f:
         cfg = json.load(f)
-    if not str(cfg.get("prompt", "")).strip():
-        raise ValueError("config.json: prompt пуст")
+    has_prompts = any(str(p).strip() for p in cfg.get("prompts", []))
+    if not str(cfg.get("prompt", "")).strip() and not has_prompts:
+        raise ValueError("config.json: prompt пуст (и список prompts пуст)")
     provider = cfg.get("provider", "auto")
     if provider not in PROVIDERS:
         raise ValueError(f"unknown provider: {provider!r} (ожидался один из {PROVIDERS})")
     return cfg
 
 
+def pick_base_prompt(cfg: dict, rng: random.Random | None = None) -> str:
+    """Случайная тема из cfg["prompts"]; если список пуст — базовый cfg["prompt"].
+
+    rng инжектится в тестах. Пустые/пробельные элементы списка игнорируются.
+    """
+    prompts = [str(p).strip() for p in cfg.get("prompts", []) if str(p).strip()]
+    if prompts:
+        return (rng if rng is not None else random).choice(prompts)
+    return str(cfg.get("prompt", "")).strip()
+
+
 def compose_prompt(cfg: dict, rng: random.Random | None = None) -> str:
-    """Базовый промпт + N случайных стиль-модификаторов из пула (аналог «температуры»).
+    """База (случайная тема) + N случайных стиль-модификаторов (аналог «температуры»).
 
     rng инжектится в тестах; k = min(styles_per_image, размер пула), без дублей.
     Пустой пул или styles_per_image <= 0 -> базовый промпт без изменений.
     """
-    base = str(cfg.get("prompt", "")).strip()
+    r = rng if rng is not None else random
+    base = pick_base_prompt(cfg, r)
     pool = [str(s).strip() for s in cfg.get("style_pool", []) if str(s).strip()]
     n = int(cfg.get("styles_per_image", 0))
     if not pool or n <= 0:
         return base
-    r = rng if rng is not None else random
     picks = r.sample(pool, min(n, len(pool)))
     return base + ", " + ", ".join(picks)
 

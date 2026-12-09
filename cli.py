@@ -6,6 +6,9 @@
   artframe set --provider auto|pollinations|local   # auto: API + breaker -> local fallback
   artframe set --add-style "in winter snow, watercolor"   # в пул случайных стилей
   artframe set --styles-per-image 2                       # сколько стилей мешать (0=выкл)
+  artframe add-prompt "retro lighthouse"  # добавить тему в ротацию (любое кол-во)
+  artframe del-prompt 2                   # убрать тему по номеру (номера — в status)
+  artframe clear-prompts                  # очистить ротацию (останется базовый prompt)
   artframe now            # сгенерировать немедленно (не сбрасывая таймер)
   artframe status         # конфиг, состояние сервиса, возраст картинки, история
   artframe on | off       # включить/выключить (systemctl enable/disable --now)
@@ -133,6 +136,48 @@ def cmd_set(a: argparse.Namespace) -> int:
     return 0
 
 
+def _print_prompts(prompts: list) -> None:
+    for i, p in enumerate(prompts, 1):
+        print(f"  {i}. {p}")
+
+
+def cmd_add_prompt(a: argparse.Namespace) -> int:
+    text = a.text.strip()
+    if not text:
+        print("ошибка: промпт не может быть пустым", file=sys.stderr)
+        return 2
+    cfg = load_cfg()
+    prompts = list(cfg.get("prompts", []))
+    prompts.append(text)
+    cfg["prompts"] = prompts
+    save_cfg(cfg)
+    print(f"тема добавлена, в ротации {len(prompts)}:")
+    _print_prompts(prompts)
+    print("scheduler подхватит в течение 5 с")
+    return 0
+
+
+def cmd_del_prompt(a: argparse.Namespace) -> int:
+    cfg = load_cfg()
+    prompts = list(cfg.get("prompts", []))
+    if not (1 <= a.n <= len(prompts)):
+        print(f"ошибка: нет темы №{a.n} (в списке {len(prompts)})", file=sys.stderr)
+        return 1
+    removed = prompts.pop(a.n - 1)
+    cfg["prompts"] = prompts
+    save_cfg(cfg)
+    print(f"удалена тема: {removed!r}, осталось {len(prompts)}")
+    return 0
+
+
+def cmd_clear_prompts(_a: argparse.Namespace) -> int:
+    cfg = load_cfg()
+    cfg["prompts"] = []
+    save_cfg(cfg)
+    print("ротация очищена — используется базовый prompt из set --prompt")
+    return 0
+
+
 def cmd_now(_a: argparse.Namespace) -> int:
     return subprocess.call([sys.executable, os.path.join(BASE, "generate.py")])
 
@@ -140,7 +185,12 @@ def cmd_now(_a: argparse.Namespace) -> int:
 def cmd_status(_a: argparse.Namespace) -> int:
     cfg = load_cfg()
     print(f"interval:  {fmt_minutes(cfg['interval_minutes'])}")
-    print(f"prompt:    {cfg.get('prompt', '')!r}")
+    prompts = [str(p).strip() for p in cfg.get("prompts", []) if str(p).strip()]
+    if prompts:
+        print(f"темы:      {len(prompts)} в ротации (случайная каждый цикл):")
+        _print_prompts(prompts)
+    else:
+        print(f"prompt:    {cfg.get('prompt', '')!r}")
     print(f"model:     {cfg.get('model') or '(default)'}")
     print(f"provider:  {cfg.get('provider', 'auto')}")
     print(f"styles:    {len(cfg.get('style_pool', []))} в пуле, "
@@ -216,6 +266,17 @@ def main(argv=None) -> int:
     sp.add_argument("--styles-per-image", type=nonneg_int, default=None, dest="styles_n",
                     help="сколько модификаторов из пула добавлять к промпту (0=выкл)")
     sp.set_defaults(fn=cmd_set)
+
+    sp = sub.add_parser("add-prompt", help="добавить тему в ротацию")
+    sp.add_argument("text", help="текст темы (промпт)")
+    sp.set_defaults(fn=cmd_add_prompt)
+
+    sp = sub.add_parser("del-prompt", help="убрать тему по номеру (номера — в status)")
+    sp.add_argument("n", type=int, help="номер темы (с 1)")
+    sp.set_defaults(fn=cmd_del_prompt)
+
+    sp = sub.add_parser("clear-prompts", help="очистить ротацию тем")
+    sp.set_defaults(fn=cmd_clear_prompts)
 
     sp = sub.add_parser("now", help="сгенерировать немедленно")
     sp.set_defaults(fn=cmd_now)

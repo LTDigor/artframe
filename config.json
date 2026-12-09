@@ -29,5 +29,6 @@
     "cyberpunk neon lighting",
     "misty morning haze"
   ],
-  "styles_per_image": 2
+  "styles_per_image": 2,
+  "prompts": []
 }
