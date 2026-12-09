@@ -4,6 +4,8 @@
   artframe set --every 10m --prompt "retro synthwave city"   # интервал и/или промпт
   artframe set --keep 20 --keep-mb 1024                      # лимиты истории
   artframe set --provider auto|pollinations|local   # auto: API + breaker -> local fallback
+  artframe set --add-style "in winter snow, watercolor"   # в пул случайных стилей
+  artframe set --styles-per-image 2                       # сколько стилей мешать (0=выкл)
   artframe now            # сгенерировать немедленно (не сбрасывая таймер)
   artframe status         # конфиг, состояние сервиса, возраст картинки, история
   artframe on | off       # включить/выключить (systemctl enable/disable --now)
@@ -30,6 +32,13 @@ BREAKER = os.environ.get("ARTFRAME_BREAKER", os.path.join(BASE, "breaker.json"))
 UNIT = "artframe.service"
 MIN_EVERY = "30s"  # защита от rate limit Pollinations
 MULT = {"s": 1 / 60, "m": 1.0, "h": 60.0, "d": 1440.0}
+
+
+def nonneg_int(s: str) -> int:
+    v = int(s)
+    if v < 0:
+        raise argparse.ArgumentTypeError("значение не может быть отрицательным")
+    return v
 
 
 def parse_every(s: str) -> float:
@@ -103,6 +112,17 @@ def cmd_set(a: argparse.Namespace) -> int:
     if a.provider is not None:
         cfg["provider"] = a.provider
         changed.append(f"provider={a.provider}")
+    if a.add_style is not None:
+        pool = list(cfg.get("style_pool", []))
+        pool.append(a.add_style.strip())
+        cfg["style_pool"] = pool
+        changed.append(f"+style (в пуле {len(pool)})")
+    if a.clear_styles:
+        cfg["style_pool"] = []
+        changed.append("пул стилей очищен")
+    if a.styles_n is not None:
+        cfg["styles_per_image"] = a.styles_n
+        changed.append(f"styles_per_image={a.styles_n}")
     if not changed:
         print("нечего менять: укажите --every/--prompt/--model/--keep/--keep-mb",
               file=sys.stderr)
@@ -123,6 +143,8 @@ def cmd_status(_a: argparse.Namespace) -> int:
     print(f"prompt:    {cfg.get('prompt', '')!r}")
     print(f"model:     {cfg.get('model') or '(default)'}")
     print(f"provider:  {cfg.get('provider', 'auto')}")
+    print(f"styles:    {len(cfg.get('style_pool', []))} в пуле, "
+          f"{cfg.get('styles_per_image', 0)} на картинку")
     try:
         open_seconds = float(cfg.get("breaker_open_seconds", 900))
         st = breaker.load_state(BREAKER, time.time(), open_seconds)
@@ -186,6 +208,13 @@ def main(argv=None) -> int:
     sp.add_argument("--provider", choices=["auto", "pollinations", "local"], default=None,
                     help="auto: API через breaker + локальный fallback; "
                          "pollinations/local: форс без fallback")
+    sp.add_argument("--add-style", default=None,
+                    help="добавить стиль-модификатор в пул (случайные N штук "
+                         "дописываются к промпту каждую генерацию)")
+    sp.add_argument("--clear-styles", action="store_true",
+                    help="очистить пул стиль-модификаторов")
+    sp.add_argument("--styles-per-image", type=nonneg_int, default=None, dest="styles_n",
+                    help="сколько модификаторов из пула добавлять к промпту (0=выкл)")
     sp.set_defaults(fn=cmd_set)
 
     sp = sub.add_parser("now", help="сгенерировать немедленно")

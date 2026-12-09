@@ -67,6 +67,22 @@ def load_cfg() -> dict:
     return cfg
 
 
+def compose_prompt(cfg: dict, rng: random.Random | None = None) -> str:
+    """Базовый промпт + N случайных стиль-модификаторов из пула (аналог «температуры»).
+
+    rng инжектится в тестах; k = min(styles_per_image, размер пула), без дублей.
+    Пустой пул или styles_per_image <= 0 -> базовый промпт без изменений.
+    """
+    base = str(cfg.get("prompt", "")).strip()
+    pool = [str(s).strip() for s in cfg.get("style_pool", []) if str(s).strip()]
+    n = int(cfg.get("styles_per_image", 0))
+    if not pool or n <= 0:
+        return base
+    r = rng if rng is not None else random
+    picks = r.sample(pool, min(n, len(pool)))
+    return base + ", " + ", ".join(picks)
+
+
 def build_url(prompt: str, model: str) -> str:
     seed = random.randint(1, 10**9)
     url = (
@@ -97,12 +113,12 @@ def fetch(prompt: str, model: str) -> bytes:
         return validate(r.read(), r.headers.get("Content-Type", ""))
 
 
-def try_api(cfg: dict) -> bytes:
+def try_api(cfg: dict, prompt: str) -> bytes:
     """ATTEMPTS попыток с BACKOFF; если все пали — raise (это ОДНА неудача breaker'а)."""
     last_err: Exception | None = None
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            return fetch(cfg["prompt"], cfg.get("model", ""))
+            return fetch(prompt, cfg.get("model", ""))
         except Exception as e:  # сеть, 429, битый ответ — всё сюда
             last_err = e
             print(f"api attempt {attempt}/{ATTEMPTS} failed: {e}", flush=True)
@@ -114,10 +130,12 @@ def try_api(cfg: dict) -> bytes:
 def generate_bytes(cfg: dict) -> bytes:
     """Выбор провайдера; в auto — breaker-логика и немедленный локальный fallback."""
     provider = cfg.get("provider", "auto")
+    prompt = compose_prompt(cfg)
+    print(f"prompt: {prompt}", flush=True)
     if provider == "local":
-        return local_gen.run_local(cfg, cfg["prompt"], random.randint(1, 10**9))
+        return local_gen.run_local(cfg, prompt, random.randint(1, 10**9))
     if provider == "pollinations":
-        return try_api(cfg)
+        return try_api(cfg, prompt)
 
     # auto
     open_seconds = float(cfg.get("breaker_open_seconds", breaker.DEFAULT_OPEN_SECONDS))
@@ -125,7 +143,7 @@ def generate_bytes(cfg: dict) -> bytes:
     st = breaker.load_state(BREAKER_PATH, time.time(), open_seconds)
     if breaker.should_try_primary(st):
         try:
-            data = try_api(cfg)
+            data = try_api(cfg, prompt)
         except Exception as e:
             st = breaker.record_failure(st, time.time(), threshold)
             breaker.save_state(BREAKER_PATH, st)
@@ -137,7 +155,7 @@ def generate_bytes(cfg: dict) -> bytes:
     else:
         left = max(0, int(st["opened_at"] + open_seconds - time.time()))
         print(f"breaker OPEN - skipping API, local generation (probe in {left}s)", flush=True)
-    return local_gen.run_local(cfg, cfg["prompt"], random.randint(1, 10**9))
+    return local_gen.run_local(cfg, prompt, random.randint(1, 10**9))
 
 
 def process(data: bytes) -> bytes:

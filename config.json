@@ -8,5 +8,26 @@
   "breaker_fail_threshold": 3,
   "breaker_open_seconds": 900,
   "local_sd_bin": "/home/ltdigor/stable-diffusion.cpp/build/bin/sd-cli",
-  "local_model_dir": "/home/ltdigor/models/qwen-image-2.1-turbo"
+  "local_model_dir": "/home/ltdigor/models/qwen-image-2.1-turbo",
+  "style_pool": [
+    "at dawn",
+    "at golden hour",
+    "at night under a full moon",
+    "during a thunderstorm",
+    "in soft rain",
+    "in winter snow",
+    "in autumn fog",
+    "in vibrant spring bloom",
+    "under starry sky",
+    "watercolor painting",
+    "oil painting on canvas",
+    "ukiyo-e woodblock print",
+    "pixel art",
+    "studio ghibli style",
+    "art nouveau poster",
+    "pencil sketch",
+    "cyberpunk neon lighting",
+    "misty morning haze"
+  ],
+  "styles_per_image": 2
 }
