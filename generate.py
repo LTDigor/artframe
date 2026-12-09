@@ -206,7 +206,11 @@ def archive_history(cfg: dict) -> str | None:
 
 
 def run_locked() -> int:
-    cfg = load_cfg()
+    try:
+        cfg = load_cfg()
+    except Exception as e:
+        print(f"config error, keeping previous image: {e}", file=sys.stderr, flush=True)
+        return 1
     try:
         data = generate_bytes(cfg)
         write_atomic(process(data), OUT_PATH)

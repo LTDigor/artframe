@@ -74,6 +74,15 @@ class TestPersistence(unittest.TestCase):
             st = breaker.load_state(os.path.join(td, "nope.json"), 5.0, 900)
             self.assertEqual(st["state"], "closed")
 
+    def test_valid_json_non_dict_defaults_to_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "breaker.json")
+            for bad in ["null", "[]", "42", '"str"']:
+                with open(p, "w") as f:
+                    f.write(bad)
+                st = breaker.load_state(p, 5.0, 900)
+                self.assertEqual(st["state"], "closed", f"bad={bad}")
+
     def test_corrupt_file_defaults_to_closed(self):
         with tempfile.TemporaryDirectory() as td:
             p = os.path.join(td, "breaker.json")

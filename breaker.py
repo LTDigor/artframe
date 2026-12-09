@@ -40,6 +40,8 @@ def load_state(path: str, now: float, open_seconds: float = DEFAULT_OPEN_SECONDS
     try:
         with open(path) as f:
             st = json.load(f)
+        if not isinstance(st, dict):
+            raise ValueError(f"breaker state is not a dict: {type(st).__name__}")
         if st.get("state") not in STATES:
             raise ValueError(f"bad state {st.get('state')!r}")
         st["failures"] = int(st.get("failures", 0))

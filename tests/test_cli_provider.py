@@ -27,6 +27,8 @@ class TestProviderCli(unittest.TestCase):
         self.addCleanup(os.environ.pop, "ARTFRAME_BASE", None)
 
     def tearDown(self):
+        # env pop ДО reload: иначе модуль останется с BASE на удалённый tmpdir
+        os.environ.pop("ARTFRAME_BASE", None)
         importlib.reload(cli)
 
     def read_cfg(self):

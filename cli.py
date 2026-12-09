@@ -26,6 +26,7 @@ BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 CFG = os.path.join(BASE, "config.json")
 IMG = os.path.join(BASE, "current.jpg")
 HIST = os.path.join(BASE, "history")
+BREAKER = os.environ.get("ARTFRAME_BREAKER", os.path.join(BASE, "breaker.json"))
 UNIT = "artframe.service"
 MIN_EVERY = "30s"  # защита от rate limit Pollinations
 MULT = {"s": 1 / 60, "m": 1.0, "h": 60.0, "d": 1440.0}
@@ -124,7 +125,7 @@ def cmd_status(_a: argparse.Namespace) -> int:
     print(f"provider:  {cfg.get('provider', 'auto')}")
     try:
         open_seconds = float(cfg.get("breaker_open_seconds", 900))
-        st = breaker.load_state(os.path.join(BASE, "breaker.json"), time.time(), open_seconds)
+        st = breaker.load_state(BREAKER, time.time(), open_seconds)
         extra = ""
         if st["state"] == "open":
             left = max(0, int(st["opened_at"] + open_seconds - time.time()))

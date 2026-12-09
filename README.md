@@ -44,4 +44,4 @@ Reset the breaker with `rm breaker.json`.
 - No new images / нет картинок: `artframe logs`. API иногда отдаёт 429 — после ретраев эстафету берёт breaker. Flux тормозит: `artframe set --model turbo`.
 - Local generation fails / локалка не работает: проверьте `local_sd_bin` и `local_model_dir` в `config.json`, прогоните команду sd-cli из `local_gen.py` руками.
 - The Turbo model renders correctly only at 8 steps, CFG 1.0 and `--sigmas qwen-image-2.1-turbo`. Do not change these. / Турбо-модель рисует только при 8 шагах, CFG 1.0 и `--sigmas qwen-image-2.1-turbo` — не менять.
-- Tests / тесты: `python3 -m unittest discover -s tests` (59 OK).
+- Tests / тесты: `python3 -m unittest discover -s tests` (60 OK).
