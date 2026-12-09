@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Один цикл генерации artframe: Pollinations API -> cover 480x320 -> current.jpg.
+"""Один цикл генерации artframe: provider -> cover 480x320 -> current.jpg + history/.
 
-Бесплатный API без ключа: https://image.pollinations.ai
-ВНИМАНИЕ: endpoint помечен Pollinations как deprecated; анонимно работает
-(проверено 2026-12-09: HTTP 200). Новый gen.pollinations.ai требует ключ
-(401 без него). Точка замены бэкенда — единственная функция fetch().
-Ответ НЕ гарантирует точный размер (на 960x640 может вернуть 940x627) —
-поэтому всё прогоняется через pipeline.cover.
+Провайдеры (config.json "provider"):
+  auto         - Pollinations через circuit breaker (breaker.json); OPEN или
+                 провал API -> в ЭТОМ ЖЕ цикле локальная генерация (sd.cpp Qwen).
+  pollinations - только API, breaker не читается и не пишется.
+  local        - только локальная генерация.
+
+Бесплатный API: https://image.pollinations.ai (провайдером помечен deprecated,
+но анонимно работает, проверено 2026-12-09; gen.pollinations.ai без ключа = 401).
+Точка замены бэкенда: build_url()/fetch(). Ответ НЕ гарантирует точный размер
+(на 960x640 может вернуть 940x627) — всё нормализуется через pipeline.cover.
 
 Защита от гонок (scheduler vs `artframe now`): весь цикл под flock на
-generate.lock, временный файл уникален (tempfile.mkstemp).
-Ошибки истории НЕ приводят к повторной генерации (экран уже обновлён).
-ARTFRAME_FAKE_SOURCE=/path/to/image.png — тестовый режим без сети.
+generate.lock, временный файл уникален (mkstemp).
+Ошибки истории — warning, НЕ повторяют генерацию (экран уже обновлён).
 
-Запуск: python3 generate.py   (читает config.json рядом с собой)
-Код возврата: 0 = успех (даже при warning истории), 1 = картинка не сгенерирована.
+Тестовые hooks (env): ARTFRAME_FAKE_SOURCE — «ответ API» из файла;
+ARTFRAME_FAKE_LOCAL_SOURCE — «локальная генерация» из файла;
+ARTFRAME_API_BASE — подменить адрес API; ARTFRAME_ATTEMPTS/ARTFRAME_BACKOFF —
+ретраи API; ARTFRAME_BREAKER — путь breaker.json.
+
+Код возврата: 0 = картинка обновлена (даже при warning истории),
+1 = ни один провайдер не сработал (старая картинка остаётся на экране).
 """
 import fcntl
 import io
@@ -30,18 +38,22 @@ import urllib.request
 
 from PIL import Image
 
+import breaker
+import local_gen
 from pipeline import cover
 
 BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 CFG_PATH = os.path.join(BASE, "config.json")
 OUT_PATH = os.path.join(BASE, "current.jpg")
 LOCK_PATH = os.path.join(BASE, "generate.lock")
+BREAKER_PATH = os.environ.get("ARTFRAME_BREAKER", os.path.join(BASE, "breaker.json"))
 
-API = "https://image.pollinations.ai/prompt/{prompt}"
+API = os.environ.get("ARTFRAME_API_BASE", "https://image.pollinations.ai") + "/prompt/{prompt}"
 GEN_W, GEN_H = 960, 640      # просим 3:2, даунскейл x2 на панель — резкость
 TIMEOUT = 120                # бесплатная очередь flux может держать минуту
-ATTEMPTS = 3
-BACKOFF = 10
+ATTEMPTS = int(os.environ.get("ARTFRAME_ATTEMPTS", "3"))
+BACKOFF = float(os.environ.get("ARTFRAME_BACKOFF", "10"))
+PROVIDERS = ("auto", "pollinations", "local")
 
 
 def load_cfg() -> dict:
@@ -49,6 +61,9 @@ def load_cfg() -> dict:
         cfg = json.load(f)
     if not str(cfg.get("prompt", "")).strip():
         raise ValueError("config.json: prompt пуст")
+    provider = cfg.get("provider", "auto")
+    if provider not in PROVIDERS:
+        raise ValueError(f"unknown provider: {provider!r} (ожидался один из {PROVIDERS})")
     return cfg
 
 
@@ -80,6 +95,49 @@ def fetch(prompt: str, model: str) -> bytes:
     )
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         return validate(r.read(), r.headers.get("Content-Type", ""))
+
+
+def try_api(cfg: dict) -> bytes:
+    """ATTEMPTS попыток с BACKOFF; если все пали — raise (это ОДНА неудача breaker'а)."""
+    last_err: Exception | None = None
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            return fetch(cfg["prompt"], cfg.get("model", ""))
+        except Exception as e:  # сеть, 429, битый ответ — всё сюда
+            last_err = e
+            print(f"api attempt {attempt}/{ATTEMPTS} failed: {e}", flush=True)
+            if attempt < ATTEMPTS:
+                time.sleep(BACKOFF)
+    raise RuntimeError(f"api unavailable after {ATTEMPTS} attempts: {last_err}")
+
+
+def generate_bytes(cfg: dict) -> bytes:
+    """Выбор провайдера; в auto — breaker-логика и немедленный локальный fallback."""
+    provider = cfg.get("provider", "auto")
+    if provider == "local":
+        return local_gen.run_local(cfg, cfg["prompt"], random.randint(1, 10**9))
+    if provider == "pollinations":
+        return try_api(cfg)
+
+    # auto
+    open_seconds = float(cfg.get("breaker_open_seconds", breaker.DEFAULT_OPEN_SECONDS))
+    threshold = int(cfg.get("breaker_fail_threshold", breaker.DEFAULT_FAIL_THRESHOLD))
+    st = breaker.load_state(BREAKER_PATH, time.time(), open_seconds)
+    if breaker.should_try_primary(st):
+        try:
+            data = try_api(cfg)
+        except Exception as e:
+            st = breaker.record_failure(st, time.time(), threshold)
+            breaker.save_state(BREAKER_PATH, st)
+            print(f"api down ({e}); breaker={st['state']} failures={st['failures']}"
+                  f" -> local fallback", flush=True)
+        else:
+            breaker.save_state(BREAKER_PATH, breaker.record_success(st, time.time()))
+            return data
+    else:
+        left = max(0, int(st["opened_at"] + open_seconds - time.time()))
+        print(f"breaker OPEN - skipping API, local generation (probe in {left}s)", flush=True)
+    return local_gen.run_local(cfg, cfg["prompt"], random.randint(1, 10**9))
 
 
 def process(data: bytes) -> bytes:
@@ -149,23 +207,15 @@ def archive_history(cfg: dict) -> str | None:
 
 def run_locked() -> int:
     cfg = load_cfg()
-    last_err: Exception | None = None
-    for attempt in range(1, ATTEMPTS + 1):
-        try:
-            data = fetch(cfg["prompt"], cfg.get("model", ""))
-            write_atomic(process(data), OUT_PATH)
-            print(f"ok: {OUT_PATH} ({len(data)} bytes source)", flush=True)
-            break
-        except Exception as e:  # сеть, 429, битый ответ — всё сюда
-            last_err = e
-            print(f"attempt {attempt}/{ATTEMPTS} failed: {e}", flush=True)
-            if attempt < ATTEMPTS:
-                time.sleep(BACKOFF)
-    else:
-        print(f"giving up, keeping previous image: {last_err}", file=sys.stderr, flush=True)
+    try:
+        data = generate_bytes(cfg)
+        write_atomic(process(data), OUT_PATH)
+    except Exception as e:  # оба провайдера пали / битая картинка
+        print(f"giving up, keeping previous image: {e}", file=sys.stderr, flush=True)
         return 1
+    print(f"ok: {OUT_PATH} ({len(data)} bytes source)", flush=True)
     # Ошибка истории — только warning: картинка уже на экране, повторная
-    # генерация (лишний запрос к API) не нужна.
+    # генерация (лишний запрос к API / минута работы sd) не нужна.
     try:
         archived = archive_history(cfg)
         if archived:
@@ -176,9 +226,10 @@ def run_locked() -> int:
 
 
 def main() -> int:
-    # Межпроцессный lock: scheduler.py и `artframe now` не пишут current.jpg одновременно.
+    # Межпроцессный lock: scheduler.py и `artframe now` не генерят одновременно.
+    # Записи breaker.json — тоже внутри этого lock'а.
     with open(LOCK_PATH, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)  # блокирующий — второй процесс просто подождёт
+        fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             return run_locked()
         finally:
