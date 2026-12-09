@@ -3,6 +3,7 @@
 
   artframe set --every 10m --prompt "retro synthwave city"   # интервал и/или промпт
   artframe set --keep 20 --keep-mb 1024                      # лимиты истории
+  artframe set --provider auto|pollinations|local   # auto: API + breaker -> local fallback
   artframe now            # сгенерировать немедленно (не сбрасывая таймер)
   artframe status         # конфиг, состояние сервиса, возраст картинки, история
   artframe on | off       # включить/выключить (systemctl enable/disable --now)
@@ -18,6 +19,8 @@ import re
 import subprocess
 import sys
 import time
+
+import breaker
 
 BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 CFG = os.path.join(BASE, "config.json")
@@ -96,6 +99,9 @@ def cmd_set(a: argparse.Namespace) -> int:
     if a.keep_mb is not None:
         cfg["history_max_mb"] = a.keep_mb
         changed.append(f"keep_mb={a.keep_mb}")
+    if a.provider is not None:
+        cfg["provider"] = a.provider
+        changed.append(f"provider={a.provider}")
     if not changed:
         print("нечего менять: укажите --every/--prompt/--model/--keep/--keep-mb",
               file=sys.stderr)
@@ -115,11 +121,25 @@ def cmd_status(_a: argparse.Namespace) -> int:
     print(f"interval:  {fmt_minutes(cfg['interval_minutes'])}")
     print(f"prompt:    {cfg.get('prompt', '')!r}")
     print(f"model:     {cfg.get('model') or '(default)'}")
+    print(f"provider:  {cfg.get('provider', 'auto')}")
+    try:
+        open_seconds = float(cfg.get("breaker_open_seconds", 900))
+        st = breaker.load_state(os.path.join(BASE, "breaker.json"), time.time(), open_seconds)
+        extra = ""
+        if st["state"] == "open":
+            left = max(0, int(st["opened_at"] + open_seconds - time.time()))
+            extra = f" (probe через {left}с)"
+        print(f"breaker:   {st['state']}{extra}, failures={st['failures']}")
+    except Exception as e:
+        print(f"breaker:   n/a ({e})")
     print(f"history:   keep {cfg.get('history_count', 10)} шт / "
           f"{cfg.get('history_max_mb', 512)} МБ")
-    state = subprocess.run(
-        ["systemctl", "is-active", UNIT], capture_output=True, text=True
-    ).stdout.strip()
+    try:
+        state = subprocess.run(
+            ["systemctl", "is-active", UNIT], capture_output=True, text=True
+        ).stdout.strip()
+    except FileNotFoundError:
+        state = "unknown (no systemctl)"
     print(f"{UNIT}: {state}")
     try:
         age = time.time() - os.path.getmtime(IMG)
@@ -162,6 +182,9 @@ def main(argv=None) -> int:
     sp.add_argument("--keep", type=int, default=None, help="сколько картинок хранить (0=выкл)")
     sp.add_argument("--keep-mb", type=float, default=None,
                     help="суммарный лимит истории, МБ (0=выкл)")
+    sp.add_argument("--provider", choices=["auto", "pollinations", "local"], default=None,
+                    help="auto: API через breaker + локальный fallback; "
+                         "pollinations/local: форс без fallback")
     sp.set_defaults(fn=cmd_set)
 
     sp = sub.add_parser("now", help="сгенерировать немедленно")
