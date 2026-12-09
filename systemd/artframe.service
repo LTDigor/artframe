@@ -14,6 +14,11 @@ StandardInput=tty
 StandardOutput=journal
 StandardError=journal
 Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+# TTYPath НЕ переключает активный VT сам — без chvt композитор не получит DRM-master.
+# "+" = выполнить от root (нужен для chvt).
+ExecStartPre=+/usr/bin/chvt 8
+ExecStopPost=+/usr/bin/chvt 1
 ExecStart=/home/ltdigor/artframe/run.sh
 Restart=always
 RestartSec=10
