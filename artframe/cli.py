@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""artframe — управление арт-экраном Nagibis на Thunderobot.
+"""artframe — арт-экран по расписанию (macOS: artframe run; Linux: kiosk-сервис).
 
   artframe set --every 10m --prompt "retro synthwave city"   # интервал и/или промпт
+  artframe set --monitor DP-2          # экран вывода (список — artframe monitors)
   artframe set --keep 20 --keep-mb 1024                      # лимиты истории
   artframe set --provider auto|pollinations|local   # auto: API + breaker -> local fallback
   artframe set --add-style "in winter snow, watercolor"   # в пул случайных стилей
@@ -15,7 +16,12 @@
   artframe add-group "Крош" "Ежик"        # один слот: варианты словами через пробел
   artframe del-group 1 | clear-groups     # убрать слот по номеру / очистить все слоты
   artframe now            # сгенерировать немедленно (не сбрасывая таймер)
+  artframe monitors       # список подключённых мониторов
+  artframe run            # полноэкранное окно на выбранном мониторе (вручную)
   artframe prompts [-n 30]  # журнал промптов последних генераций
+  artframe breaker [status|reset]  # breaker сбоев API: состояние / сброс
+  artframe doctor         # диагностика установки
+  artframe service install|remove  # kiosk-сервис systemd+weston (Linux)
   artframe status         # конфиг, состояние сервиса, возраст картинки, история
   artframe on | off       # включить/выключить (systemctl enable/disable --now)
   artframe logs [-n 50]   # журнал сервиса
@@ -592,6 +598,28 @@ def cmd_logs(a: argparse.Namespace) -> int:
     return subprocess.call(["journalctl", "-u", UNIT, "-n", str(a.n), "--no-pager"])
 
 
+def cmd_breaker(a: argparse.Namespace) -> int:
+    """Circuit breaker API: статус или сброс (удаление breaker.json)."""
+    path = breaker_path()
+    if a.action == "reset":
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        print(f"breaker сброшен: состояние = closed ({path} удалён)")
+        return 0
+    cfg = load_cfg()
+    open_seconds = float(cfg.get("breaker_open_seconds",
+                                 breaker.DEFAULT_OPEN_SECONDS))
+    st = breaker.load_state(path, time.time(), open_seconds)
+    extra = ""
+    if st["state"] == breaker.STATE_OPEN:
+        left = max(0, int(st["opened_at"] + open_seconds - time.time()))
+        extra = f", проба API через {left} с"
+    print(f"breaker: {st['state']}, failures={st['failures']}{extra} ({path})")
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
         prog="artframe", description=__doc__,
@@ -691,6 +719,10 @@ def main(argv=None) -> int:
 
     sp = sub.add_parser("doctor", help="диагностика установки")
     sp.set_defaults(fn=cmd_doctor)
+
+    sp = sub.add_parser("breaker", help="circuit breaker API: статус/сброс")
+    sp.add_argument("action", choices=["status", "reset"], nargs="?", default="status")
+    sp.set_defaults(fn=cmd_breaker)
 
     sp = sub.add_parser("status", help="конфиг и состояние")
     sp.set_defaults(fn=cmd_status)

@@ -53,6 +53,26 @@ class TestProviderCli(unittest.TestCase):
         self.assertIn("provider:", text)
         self.assertIn("breaker:", text)
 
+    def test_breaker_status_default_closed(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["breaker", "status"]), 0)
+        self.assertIn("closed", out.getvalue())
+
+    def test_breaker_reset_clears_open_state(self):
+        import time
+
+        from artframe import breaker as breaker_mod
+        path = cli.breaker_path()
+        breaker_mod.save_state(path, {"state": "open", "failures": 5,
+                                      "opened_at": time.time(), "updated_at": time.time()})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["breaker", "reset"]), 0)
+        st = breaker_mod.load_state(path, time.time())
+        self.assertEqual(st["state"], "closed")
+        self.assertEqual(st["failures"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
