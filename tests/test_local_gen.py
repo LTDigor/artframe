@@ -1,7 +1,14 @@
+import base64
 import io
+import json
+import threading
 import os
+import socket
+import subprocess
 import sys
+import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from PIL import Image
@@ -58,6 +65,195 @@ class TestRunLocal(unittest.TestCase):
         with self.assertRaises(RuntimeError) as cm:
             local_gen.run_local(cfg, "prompt", 1)
         self.assertIn("not found", str(cm.exception))
+
+
+class TestResidentServer(unittest.TestCase):
+    """Резидентный режим: сервер поднимается один раз, картинки идут через HTTP."""
+
+    def setUp(self):
+        self.saved = {k: getattr(local_gen, k) for k in
+                      ("SERVER_PORTS", "_port_free", "SD_LOG", "subprocess")}
+        self.td = tempfile.mkdtemp(prefix="artframe_sd_")
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", self.td]))
+        local_gen.SD_LOG = os.path.join(self.td, "sd-server.log")
+
+        def restore():
+            for k, v in self.saved.items():
+                setattr(local_gen, k, v)
+            local_gen._proc, local_gen._port = None, 0
+        self.addCleanup(restore)
+        local_gen._proc, local_gen._port = None, 0
+
+    def test_sd_server_bin_derived_from_cli_path(self):
+        srv = os.path.join(self.td, "sd-server")
+        with open(srv, "w"):
+            pass
+        self.assertEqual(
+            local_gen.sd_server_bin({"local_sd_bin": os.path.join(self.td, "sd-cli")}), srv)
+
+    def test_sd_server_bin_explicit_wins(self):
+        self.assertEqual(local_gen.sd_server_bin(
+            {"local_sd_server_bin": "/opt/sd-server", "local_sd_bin": "/x/sd-cli"}),
+            "/opt/sd-server")
+
+    def test_sd_server_bin_falls_back_to_cli(self):
+        cfg = {"local_sd_bin": "/nonexistent/dir/sd-cli"}
+        self.assertEqual(local_gen.sd_server_bin(cfg), "/nonexistent/dir/sd-cli")
+
+    def test_build_server_command(self):
+        cmd = local_gen.build_server_command("/opt/sd-server", "/m", 8765)
+        pairs = dict(zip(cmd, cmd[1:]))
+        self.assertEqual(pairs["--listen-port"], "8765")
+        self.assertEqual(pairs["--listen-ip"], "127.0.0.1")
+        self.assertEqual(pairs["--weight-residency-ttl"], "-1")  # веса не выгружаем
+        self.assertEqual(pairs["--sigmas"], "qwen-image-2.1-turbo")
+        self.assertEqual(pairs["--steps"], "8")
+        self.assertEqual(pairs["--cfg-scale"], "1.0")
+        self.assertNotIn("-p", cmd)
+        self.assertNotIn("-o", cmd)
+
+    def test_one_shot_command_unchanged(self):
+        cmd = local_gen.build_sd_command("/opt/sd", "/m", "tree", "/tmp/o.png", 7)
+        pairs = dict(zip(cmd, cmd[1:]))
+        self.assertEqual((pairs["-p"], pairs["-o"], pairs["--seed"]),
+                         ("tree", "/tmp/o.png", "7"))
+
+    def test_run_local_dispatch(self):
+        seen = []
+        real = (local_gen.run_local_cli, local_gen.run_local_server)
+        local_gen.run_local_cli = lambda cfg, p, s: seen.append("cli") or b"cli"
+        local_gen.run_local_server = lambda cfg, p, s: seen.append("server") or b"srv"
+        try:
+            os.environ.pop("ARTFRAME_FAKE_LOCAL_SOURCE", None)
+            self.assertEqual(local_gen.run_local({}, "p", 1), b"srv")  # дефолт — сервер
+            self.assertEqual(local_gen.run_local({"local_mode": "cli"}, "p", 1), b"cli")
+            with self.assertRaises(RuntimeError):
+                local_gen.run_local({"local_mode": "что-то"}, "p", 1)
+        finally:
+            local_gen.run_local_cli, local_gen.run_local_server = real
+
+    def test_server_started_once_and_reused(self):
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (1, 2, 3)).save(buf, "PNG")
+        png_b64 = base64.b64encode(buf.getvalue()).decode()
+
+        class Handler(BaseHTTPRequestHandler):
+            seen = []
+
+            def log_message(self, format, *a):  # тишина в тестах
+                pass
+
+            def do_GET(self):
+                Handler.seen.append(("GET", self.path))
+                body = b'{"models": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                Handler.seen.append(("POST", self.path, json.loads(self.rfile.read(n))))
+                body = json.dumps({"images": [png_b64]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+
+        procs = []
+
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                self.cmd, self.kw = cmd, kw
+                self.pid = 2 ** 20  # заведомо мёртвый pid: killpg упадёт в OSError
+                self.dead = False
+                procs.append(self)
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                self.dead = True
+
+            def kill(self):
+                self.dead = True
+
+        class FakeSubprocess:
+            Popen = FakePopen
+            STDOUT = subprocess.STDOUT
+            DEVNULL = subprocess.DEVNULL
+            PIPE = subprocess.PIPE
+
+        local_gen.subprocess = FakeSubprocess
+        local_gen.SERVER_PORTS = (port,)
+        local_gen._port_free = lambda p: True
+        Handler.seen = []
+
+        srv_bin = os.path.join(self.td, "sd-server")  # fake Popen его не запустит
+        with open(srv_bin, "w"):
+            pass
+        cfg = {"local_sd_bin": "/nonexistent/sd-cli", "local_sd_server_bin": srv_bin,
+               "local_model_dir": self.td}
+        os.environ.pop("ARTFRAME_FAKE_LOCAL_SOURCE", None)
+        d1 = local_gen.run_local(cfg, "первый промпт", 11)
+        d2 = local_gen.run_local(cfg, "второй промпт", 22)
+        self.assertEqual(d1, buf.getvalue())
+        self.assertEqual(d2, buf.getvalue())
+        self.assertEqual(len(procs), 1, "сервер должен подняться ровно один раз")
+        posts = [x for x in Handler.seen if x[0] == "POST"]
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0][1], "/sdapi/v1/txt2img")
+        self.assertEqual(posts[0][2]["prompt"], "первый промпт")
+        self.assertEqual(posts[0][2]["steps"], 8)
+        self.assertEqual(posts[0][2]["seed"], 11)
+        self.assertEqual([x[1] for x in Handler.seen if x[0] == "GET"],
+                         ["/sdapi/v1/sd-models"], "readiness проверяется при старте")
+        info = local_gen.server_info()
+        self.assertTrue(info["running"])
+        self.assertEqual(info["images"], 2)
+        local_gen.stop_server()
+        self.assertTrue(procs[0].dead)
+        self.assertFalse(local_gen.is_server_running())
+
+    def test_http_failure_kills_server_and_raises(self):
+        srv_bin = os.path.join(self.td, "sd-server")
+        with open(srv_bin, "w"):
+            pass
+
+        class Dead:
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            pid = 2 ** 20
+
+        local_gen._proc, local_gen._port = Dead(), 1  # порт, где никто не слушает
+        with self.assertRaises(RuntimeError) as cm:
+            local_gen.run_local_server({"local_sd_server_bin": srv_bin}, "p", 1)
+        self.assertIn("sd-server failed", str(cm.exception))
+        self.assertIsNone(local_gen._proc, "сбойный сервер обязан быть снят")
 
 
 if __name__ == "__main__":

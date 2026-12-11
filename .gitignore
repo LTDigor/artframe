@@ -1,8 +1,16 @@
 current.jpg
 .current_*.jpg
 generate.lock
+generate.stream.lock
 history/
+pending/
 __pycache__/
 cage.log
 weston.log
+*.log
 breaker.json
+stats.json
+prompts.jsonl
+config.json
+.venv/
+.hermes/

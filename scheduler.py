@@ -1,17 +1,33 @@
 #!/usr/bin/env python3
-"""Планировщик artframe: генерирует картинку раз в interval_minutes.
+"""Планировщик artframe: показывает запас картинок по интервалу и сторожит генератор.
 
-Запускается потоком из app.py (сабпроцессом) — крах генерации не роняет viewer.
-- Конфиг hot-reload: mtime config.json проверяется каждый тик (ARTFRAME_TICK, default 5с);
-  при изменении — немедленная перегенерация. `artframe set` не требует рестарта сервиса.
-- Провал generate.py -> ретрай через RETRY_AFTER_FAILURE (60с), а не через полный интервал.
-- Старая current.jpg никогда не удаляется: экран показывает последнюю удачную картинку.
+- `generate.py --stream` работает постоянно: генерит пачку images_per_batch (дефолт
+  10) картинок в pending/, после чего спит с загруженной моделью, пока запас не
+  опустеет. Scheduler читает его stdout (строки `#IMAGE\\t<путь>\\t<глубина>/<пачка>`),
+  выставляет картинки на экран раз в interval_minutes и перезапускает генератор при падении.
+- Экран обновляется из ГОТОВОГО запаса, а не по факту генерации: следующая картинка
+  уже лежит на диске, поэтому показ не зависит от времени диффузии и от перезагрузки модели.
+- Смена промпт-настроек (prompt/prompts/prompt_groups/style_pool/model/provider/
+  local_mode) сбрасывает запас — иначе новая тема ждала бы очереди старых картинок.
+  Интервал и лимиты истории запас не трогают.
+- Hot reload config.json по mtime (тик ARTFRAME_TICK, default 5с): `artframe set`
+  применяется сам, без рестартов сервиса.
+- Запас переживает рестарт сервиса: свежие pending/ подхватываются, устаревшие
+  (старше batch*interval) удаляются.
+- app.py держит нас сабпроцессом — крах генерации не роняет картинку на экране;
+  при выходе terminate доходит до генератора, а тот гасит резидентный sd-server.
 """
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import generate  # общие пути, pending/, история — не дублируем ради одного вызова
 
 BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 CFG = os.path.join(BASE, "config.json")
@@ -19,6 +35,27 @@ GEN = os.path.join(BASE, "generate.py")
 TICK = float(os.environ.get("ARTFRAME_TICK", "5"))
 RETRY_AFTER_FAILURE = float(os.environ.get("ARTFRAME_RETRY", "60"))
 MIN_INTERVAL_MIN = float(os.environ.get("ARTFRAME_MIN_INTERVAL", "0.5"))
+IMAGE_PREFIX = "#IMAGE\t"
+# изменения этих ключей делают уже сгенерированную пачку неактуальной
+PROMPT_KEYS = ("prompt", "prompts", "prompt_groups", "style_pool",
+               "styles_per_image", "model", "provider", "local_mode")
+
+_stop = False
+
+
+def _on_signal(signum, frame):  # noqa: ARG001 - app.py/systemd шлют SIGTERM/SIGINT
+    global _stop
+    _stop = True
+
+
+def sleep_or_stop(seconds: float) -> bool:
+    """Спать, но проснуться на сигнал. False = надо выходить."""
+    t_end = time.time() + seconds
+    while time.time() < t_end:
+        if _stop:
+            return False
+        time.sleep(min(0.25, t_end - time.time()))
+    return not _stop
 
 
 def clamp_interval(minutes: float) -> float:
@@ -33,36 +70,167 @@ def load_cfg() -> dict:
     return cfg
 
 
-def main() -> int:
-    cfg = load_cfg()
-    cfg_mtime = os.stat(CFG).st_mtime
-    next_gen = 0.0  # первая генерация — сразу после старта
-    while True:
+def prompt_sig(cfg: dict) -> str:
+    """Отпечаток промпт-настроек: изменился — старую пачку выбрасываем."""
+    return json.dumps({k: cfg.get(k) for k in PROMPT_KEYS},
+                      sort_keys=True, ensure_ascii=False)
+
+
+def start_generator() -> subprocess.Popen:
+    """Поток опережающей генерации: stdout — нам, stderr — в журнал сервиса как есть."""
+    return subprocess.Popen([sys.executable, GEN, "--stream"],
+                            stdout=subprocess.PIPE, stderr=None,
+                            text=True, bufsize=1)
+
+
+def stop_generator(proc: subprocess.Popen | None, grace: float = 20.0) -> None:
+    """SIGTERM генератору: его atexit снимет резидентный sd-server, потом добиваем."""
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    t_end = time.time() + grace
+    while time.time() < t_end and proc.poll() is None:
+        time.sleep(0.2)
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+
+def drain(proc: subprocess.Popen, queue: list) -> int:
+    """Собрать готовые картинки из stdout генератора; чужие строки — в журнал.
+
+    readline после select не блокируется; возвращаем число новых файлов в очереди.
+    """
+    out = proc.stdout
+    if not out:
+        return 0
+    added = 0
+    while select.select([out], [], [], 0)[0]:
+        line = out.readline()
+        if not line:  # pipe закрыт: процесс умер — разберёмся по poll() на этом тике
+            break
+        line = line.rstrip("\n")
+        if not line.startswith(IMAGE_PREFIX):
+            print(f"[gen] {line}", flush=True)
+            continue
+        path = line[len(IMAGE_PREFIX):].split("\t", 1)[0].strip()
+        if path and os.path.isfile(path) and path not in queue:
+            queue.append(path)
+            added += 1
+    return added
+
+
+def purge(queue: list) -> int:
+    """Выбросить весь запас: после смены темы старые картинки показывать нельзя."""
+    paths = list(queue) + [p for p in generate.pending_files() if p not in queue]
+    removed = 0
+    for p in paths:
         try:
-            mtime = os.stat(CFG).st_mtime
+            os.remove(p)
+            removed += 1
         except OSError:
-            mtime = cfg_mtime
-        if mtime != cfg_mtime:
-            cfg_mtime = mtime
-            cfg = load_cfg()
-            next_gen = 0.0
-            print(
-                f"[scheduler] config reloaded: every {cfg['interval_minutes']}m, "
-                f"prompt={cfg.get('prompt', '')!r}",
-                flush=True,
-            )
-        now = time.time()
-        if now >= next_gen:
-            rc = subprocess.call([sys.executable, GEN])
-            if rc == 0:
-                next_gen = time.time() + cfg["interval_minutes"] * 60
-            else:
-                print(
-                    f"[scheduler] generate failed rc={rc}, retry in {RETRY_AFTER_FAILURE}s",
-                    flush=True,
-                )
-                next_gen = time.time() + RETRY_AFTER_FAILURE
-        time.sleep(TICK)
+            pass
+    queue.clear()
+    return removed
+
+
+def adopt(cfg: dict, queue: list) -> int:
+    """Подхватить запас после рестарта; устаревшее (старше пачки*интервала) — в мусор."""
+    ttl = generate.batch_size(cfg) * clamp_interval(cfg["interval_minutes"]) * 60
+    now = time.time()
+    for p in generate.pending_files():
+        try:
+            if now - os.path.getmtime(p) > ttl:
+                os.remove(p)
+                continue
+        except OSError:
+            continue
+        if p not in queue:
+            queue.append(p)
+    return len(queue)
+
+
+def show(path: str, cfg: dict) -> None:
+    """pending -> current.jpg (тот же ФС, os.replace атомарен) + архив в history/."""
+    try:
+        os.replace(path, generate.OUT_PATH)
+    except OSError as e:  # файл мог уйти из-под нас (purge/ручная чистка) — не страшно
+        print(f"[scheduler] warning: show failed {os.path.basename(path)}: {e}",
+              file=sys.stderr, flush=True)
+        return
+    print(f"[scheduler] shown: {os.path.basename(path)} "
+          f"(запас {len(generate.pending_files())})", flush=True)
+    try:  # история не должна ронять показ: картинка уже на экране
+        generate.archive_history(cfg)
+    except Exception as e:
+        print(f"[scheduler] warning: history failed: {e}", file=sys.stderr, flush=True)
+
+
+def describe(cfg: dict) -> str:
+    """Строка в журнал: что крутим. Реальный промпт каждой картинки печатает generate.py."""
+    return (f"every {cfg['interval_minutes']}m, prompt={cfg.get('prompt', '')!r}, "
+            f"themes={len(cfg.get('prompts') or [])}, "
+            f"slots={len(cfg.get('prompt_groups') or [])}, "
+            f"batch={generate.batch_size(cfg)}, "
+            f"provider={cfg.get('provider', 'auto')}, "
+            f"local_mode={cfg.get('local_mode', 'server')}")
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+    try:
+        cfg = load_cfg()
+    except Exception as e:
+        print(f"[scheduler] config error: {e}", file=sys.stderr, flush=True)
+        return 1
+    cfg_mtime = os.stat(CFG).st_mtime
+    sig = prompt_sig(cfg)
+    queue: list = []
+    print(f"[scheduler] start: {describe(cfg)}, запас {adopt(cfg, queue)}", flush=True)
+    gen = start_generator()
+    next_display = 0.0  # monotonic: первая готовая картинка — сразу
+    try:
+        while not _stop:
+            if gen.poll() is not None:
+                drain(gen, queue)  # дочитать хвост, чтобы не потерять готовые файлы
+                print(f"[scheduler] generator exited rc={gen.returncode}, "
+                      f"restart in {RETRY_AFTER_FAILURE:.0f}s", flush=True)
+                if not sleep_or_stop(RETRY_AFTER_FAILURE):
+                    break
+                gen = start_generator()
+            drain(gen, queue)
+
+            try:
+                mtime = os.stat(CFG).st_mtime
+            except OSError:
+                mtime = cfg_mtime
+            if mtime != cfg_mtime:
+                cfg_mtime = mtime
+                try:
+                    cfg = load_cfg()
+                except Exception as e:  # config.json битый — живём на старых настройках
+                    print(f"[scheduler] config error, keeping previous image: {e}",
+                          file=sys.stderr, flush=True)
+                    continue
+                new_sig = prompt_sig(cfg)
+                flushed = purge(queue) if new_sig != sig else 0
+                sig = new_sig
+                next_display = 0.0  # отреагировать сразу, не дожидаясь старого графика
+                adopt(cfg, queue)
+                print(f"[scheduler] config reloaded: {describe(cfg)}"
+                      f"{f', запас сброшен ({flushed})' if flushed else ''}", flush=True)
+
+            if queue and time.monotonic() >= next_display:
+                path = queue.pop(0)
+                show(path, cfg)
+                next_display = time.monotonic() + clamp_interval(cfg["interval_minutes"]) * 60
+            if not sleep_or_stop(TICK):
+                break
+    finally:
+        stop_generator(gen)
+        print("[scheduler] stopped", flush=True)
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,32 +1,75 @@
 #!/usr/bin/env python3
-"""Локальная генерация: stable-diffusion.cpp + Qwen-Image-2.1-Turbo Q4 GGUF.
+"""Локальная генерация: stable-diffusion.cpp + Qwen-Image-2.1-turbo Q4 GGUF.
+
+Два режима (config.json "local_mode"):
+  server — дефолт. `sd-server` держится в памяти: модели (~10 ГБ) загружаются
+      ОДИН раз, дальше только диффузия. Нужен для пакетной генерации
+      (images_per_batch) и чтобы модель «не загружалась/выгружалась постоянно».
+      --weight-residency-ttl -1: веса не выгружаются никогда; освободить память —
+      только остановить сервис (`artframe off`).
+  cli    — прежний one-shot: `sd-cli` на каждую картинку, загрузка моделей
+      каждый раз заново (медленно, зато без резидентной памяти).
+
+sd-cli и sd-server — РАЗНЫЕ бинарники одной сборки; путь к серверу выводится из
+local_sd_bin (.../bin/sd-cli -> .../bin/sd-server), если не задан явно.
 
 Модель — дистиллят: РОВНО 8 шагов, CFG 1.0, фиксированный schedule
 (--sigmas qwen-image-2.1-turbo), euler, без negative prompt. С другими
-параметрами картинка будет сломана — не «улучшать» их.
+параметрами картинка будет сломана — не «улучшать» их. Параметры задаём
+дефолтами при старте сервера и дублируем в каждом запросе.
 
-Файлы моделей (канонические имена, Task 6 скачивает и переименовывает):
-  <model_dir>/qwen-image-2.1-turbo-Q4_K_M.gguf   (~4.2 ГБ, diffusion)
-  <model_dir>/qwen3vl-8b-q4_k_xl.gguf            (~5 ГБ, text encoder)
-  <model_dir>/qwen-image-2.1-vae.safetensors     (~0.5 ГБ, VAE)
+Эндпоинты sd-server (A1111-совместимые, examples/server/api.md):
+  GET  /sdapi/v1/sd-models  — readiness: отвечает, как только поднялся HTTP
+  POST /sdapi/v1/txt2img    — {"images": ["<base64 PNG>", ...]}
+  --weight-residency-ttl N  — сервер сам выбрасывает веса из RAM/VRAM после N
+                              секунд простоя (-1 = держать, 0 = сразу выгружать)
+
+Запросы всегда по одной картинке (batch_size не используем): следующая картинка
+попадает в очередь сразу, сбой на 7-й не выбрасывает первые 6, batch не ест память.
 
 GPU: Vulkan (RADV на 890M). CPU fallback = пересборка sd.cpp без -DSD_VULKAN.
 ARTFRAME_FAKE_LOCAL_SOURCE=/path/img.png — тестовый режим без запуска sd.
 """
+import atexit
+import base64
+import json
 import os
+import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 
 DEFAULT_SD_BIN = "/home/ltdigor/stable-diffusion.cpp/build/bin/sd-cli"
 DEFAULT_MODEL_DIR = "/home/ltdigor/models/qwen-image-2.1-turbo"
 LOCAL_TIMEOUT = 1800   # 30 мин hard limit: CPU-режим может быть медленным
 W, H = 960, 640        # как API: генерим 3:2, pipeline.cover дожмёт до 480x320
 
+SERVER_PORTS = tuple(range(8765, 8776))   # только 127.0.0.1, один порт на сервер
+READY_TIMEOUT = float(os.environ.get("ARTFRAME_SD_READY_TIMEOUT", "900"))
+GEN_TIMEOUT = float(os.environ.get("ARTFRAME_SD_GEN_TIMEOUT", "1800"))
+BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
+SD_LOG = os.path.join(BASE, "sd-server.log")
+MODES = ("server", "cli")
+
+_proc: subprocess.Popen | None = None
+_port: int = 0
+_stats: dict = {"startup_s": 0.0, "first_gen_s": 0.0, "gen_s": [], "starts": 0}
+
+
+def _stop_at_exit() -> None:
+    """Процесс генератора уходит — резидентный sd-server не должен остаться сиротой."""
+    stop_server()
+
+
+atexit.register(_stop_at_exit)
+
 
 def build_sd_command(sd_bin: str, model_dir: str, prompt: str,
                      out_path: str, seed: int, width: int = W, height: int = H) -> list:
-    return [
+    """Флаги модели — общие для sd-cli и sd-server (one-shot рисует -p/-o сам)."""
+    cmd = [
         sd_bin,
         "--diffusion-model", os.path.join(model_dir, "qwen-image-2.1-turbo-Q4_K_M.gguf"),
         "--llm", os.path.join(model_dir, "qwen3vl-8b-q4_k_xl.gguf"),
@@ -37,19 +80,192 @@ def build_sd_command(sd_bin: str, model_dir: str, prompt: str,
         "--sampling-method", "euler",
         "--width", str(width),
         "--height", str(height),
-        "--seed", str(seed),
-        "-p", prompt,
-        "-o", out_path,
     ]
+    if out_path:  # one-shot: промпт и файл вывода нужны; серверу — нет
+        cmd += ["--seed", str(seed), "-p", prompt, "-o", out_path]
+    return cmd
 
 
-def run_local(cfg: dict, prompt: str, seed: int) -> bytes:
-    """Сгенерить картинку локально, вернуть сырые байты (PNG). RuntimeError при неудаче."""
-    fake = os.environ.get("ARTFRAME_FAKE_LOCAL_SOURCE")
-    if fake:  # тестовый режим
-        print(f"local: fake source {fake}", flush=True)
-        with open(fake, "rb") as f:
-            return f.read()
+def build_server_command(sd_server_bin: str, model_dir: str, port: int) -> list:
+    """Резидентный сервер: те же флаги модели, промпт/seed — из HTTP-запроса.
+
+    --weight-residency-ttl -1 = веса не выгружать: цель фичи в том, чтобы модель
+    не гонять туда-сюда между картинками пачки. Освободить память — `stop` сервиса.
+    """
+    cmd = build_sd_command(sd_server_bin, model_dir, "", "", 0)
+    cmd += ["--listen-ip", "127.0.0.1", "--listen-port", str(port),
+            "--weight-residency-ttl", "-1"]
+    return cmd
+
+
+def sd_server_bin(cfg: dict) -> str:
+    """.../bin/sd-cli -> .../bin/sd-server; local_sd_server_bin перебивает вывод."""
+    explicit = cfg.get("local_sd_server_bin")
+    if explicit:
+        return explicit
+    guess = os.path.join(os.path.dirname(cfg.get("local_sd_bin") or DEFAULT_SD_BIN),
+                         "sd-server")
+    return guess if os.path.exists(guess) else (cfg.get("local_sd_bin") or DEFAULT_SD_BIN)
+
+
+def is_server_running() -> bool:
+    return _proc is not None and _proc.poll() is None
+
+
+def server_info() -> dict:
+    """Для статуса/логов: порт, pid, сколько раз поднимали, среднее время картинки."""
+    gens = _stats["gen_s"]
+    return {"port": _port, "running": is_server_running(), "starts": _stats["starts"],
+            "startup_s": round(_stats["startup_s"], 1),
+            "first_gen_s": round(_stats["first_gen_s"], 1),
+            "avg_gen_s": round(sum(gens) / len(gens), 1) if gens else None,
+            "images": len(gens)}
+
+
+def stop_server() -> None:
+    """Снять резидентный сервер (всю process group: Vulkan-потомки тоже умрут)."""
+    global _proc, _port
+    p, _proc, _port = _proc, None, 0
+    if p is None or p.poll() is not None:
+        return
+
+    def _kill(sig: int) -> None:
+        try:
+            os.killpg(os.getpgid(p.pid), sig)
+        except OSError:  # группа уже умерла / нет прав — бьём сам процесс
+            (p.terminate if sig == 15 else p.kill)()
+
+    _kill(15)
+    try:
+        p.wait(timeout=10)
+    except Exception:
+        _kill(9)
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _url(path: str) -> str:
+    return f"http://127.0.0.1:{_port}{path}"
+
+
+def _get(path: str, timeout: float = 5.0) -> bytes:
+    with urllib.request.urlopen(_url(path), timeout=timeout) as r:
+        return r.read()
+
+
+def _log_tail(n: int = 600) -> str:
+    try:
+        with open(SD_LOG, "rb") as f:
+            return f.read()[-n:].decode("utf-8", "replace").strip()
+    except OSError:
+        return "(лог не читается)"
+
+
+def start_server(cfg: dict) -> None:
+    """Поднять sd-server на первом свободном порту и дождаться HTTP-ответа.
+
+    Загрузка весов в RAM/VRAM ленивая — её оплачивает первая генерация,
+    поэтому её время отдельно кладём в _stats["first_gen_s"].
+    """
+    global _proc, _port
+    stop_server()
+    srv = sd_server_bin(cfg)
+    model_dir = cfg.get("local_model_dir") or DEFAULT_MODEL_DIR
+    if not os.path.exists(srv):
+        raise RuntimeError(f"sd server binary not found: {srv}")
+    last = None
+    for port in SERVER_PORTS:
+        if not _port_free(port):
+            continue
+        _port = port  # нужен _port до первого запроса readiness
+        log = open(SD_LOG, "ab", buffering=0)
+        t0 = time.time()
+        try:
+            proc = subprocess.Popen(build_server_command(srv, model_dir, port),
+                                    stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=True, cwd=model_dir)
+        except OSError as e:
+            log.close()
+            _port = 0
+            raise RuntimeError(f"failed to start {srv}: {e}") from e
+        reason = None
+        while time.time() - t0 < READY_TIMEOUT:
+            if proc.poll() is not None:
+                reason = f"sd-server вышел rc={proc.returncode}: {_log_tail()}"
+                break
+            try:
+                _get("/sdapi/v1/sd-models", timeout=2)
+            except (urllib.error.URLError, OSError):
+                time.sleep(1)
+                continue
+            except Exception as e:  # HTTP 4xx/5xx тоже значит «HTTP уже живёт»
+                print(f"local: sd-server отвечает с ошибкой ({e}) — считаем готовым",
+                      flush=True)
+            _proc, _stats["startup_s"] = proc, time.time() - t0
+            _stats["starts"] += 1
+            _stats["gen_s"] = []
+            print(f"local: sd-server готов на :{port} за {_stats['startup_s']:.1f}s "
+                  f"(pid {proc.pid}, веса держим в памяти, лог {SD_LOG})", flush=True)
+            log.close()
+            return
+        log.close()
+        if proc.poll() is None:
+            _proc = proc  # чтобы stop_server добил зависший процесс
+            stop_server()
+        _port = 0
+        last = reason or f"sd-server не поднялся за {READY_TIMEOUT:.0f}s: {_log_tail()}"
+    raise RuntimeError(last or "нет свободного порта в диапазоне SERVER_PORTS")
+
+
+def _post_txt2img(payload: dict) -> bytes:
+    req = urllib.request.Request(
+        _url("/sdapi/v1/txt2img"), data=json.dumps(payload).encode(),
+        method="POST", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=GEN_TIMEOUT) as r:
+        body = json.loads(r.read())
+    imgs = body.get("images") or []
+    if not imgs:
+        raise RuntimeError(f"sd-server вернул без картинок: {str(body)[:200]}")
+    return base64.b64decode(imgs[0])
+
+
+def run_local_server(cfg: dict, prompt: str, seed: int) -> bytes:
+    """Одна картинка через резидентный сервер. Сбой = убить сервер (перезапустится сам)."""
+    try:
+        if not is_server_running():
+            start_server(cfg)
+        t0 = time.time()
+        data = _post_txt2img({"prompt": prompt, "negative_prompt": "", "seed": int(seed),
+                              "width": W, "height": H, "steps": 8, "cfg_scale": 1.0,
+                              "sampler_name": "Euler"})
+        dt = time.time() - t0
+        _stats["gen_s"].append(dt)
+        _stats["gen_s"] = _stats["gen_s"][-50:]
+        if len(_stats["gen_s"]) == 1:
+            _stats["first_gen_s"] = dt  # сюда входит загрузка весов в RAM/VRAM
+        print(f"local: generated in {dt:.1f}s "
+              f"(первая после загрузки модели: {_stats['first_gen_s']:.1f}s, "
+              f"средняя: {sum(_stats['gen_s']) / len(_stats['gen_s']):.1f}s)", flush=True)
+        return data
+    except Exception as e:
+        stop_server()  # следующего цикла хватит, чтобы поднять заново
+        raise RuntimeError(f"sd-server failed: {e}") from e
+
+
+def run_local_cli(cfg: dict, prompt: str, seed: int) -> bytes:
+    """Прежний one-shot: sd-cli на одну картинку (модели грузятся заново)."""
     sd_bin = cfg.get("local_sd_bin") or DEFAULT_SD_BIN
     model_dir = cfg.get("local_model_dir") or DEFAULT_MODEL_DIR
     with tempfile.TemporaryDirectory(prefix="artframe_local_") as td:
@@ -66,6 +282,19 @@ def run_local(cfg: dict, prompt: str, seed: int) -> bytes:
         if r.returncode != 0 or not os.path.exists(out):
             raise RuntimeError(
                 f"sd failed rc={r.returncode} after {dt:.0f}s: {r.stderr[-400:]}")
-        print(f"local: generated in {dt:.0f}s", flush=True)
+        print(f"local: generated in {dt:.0f}s (one-shot)", flush=True)
         with open(out, "rb") as f:
             return f.read()
+
+
+def run_local(cfg: dict, prompt: str, seed: int) -> bytes:
+    """Сгенерить локально, вернуть сырые байты PNG. RuntimeError при неудаче."""
+    fake = os.environ.get("ARTFRAME_FAKE_LOCAL_SOURCE")
+    if fake:  # тестовый режим: локальный файл вместо sd
+        print(f"local: fake source {fake}", flush=True)
+        with open(fake, "rb") as f:
+            return f.read()
+    mode = cfg.get("local_mode", "server")
+    if mode not in MODES:
+        raise RuntimeError(f"unknown local_mode: {mode!r} (ожидался один из {MODES})")
+    return run_local_cli(cfg, prompt, seed) if mode == "cli" else run_local_server(cfg, prompt, seed)

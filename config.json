@@ -5,6 +5,8 @@
   "history_count": 10,
   "history_max_mb": 512,
   "provider": "auto",
+  "images_per_batch": 10,
+  "local_mode": "server",
   "breaker_fail_threshold": 3,
   "breaker_open_seconds": 900,
   "local_sd_bin": "/home/ltdigor/stable-diffusion.cpp/build/bin/sd-cli",
@@ -30,5 +32,6 @@
     "misty morning haze"
   ],
   "styles_per_image": 2,
-  "prompts": []
+  "prompts": [],
+  "prompt_groups": []
 }
