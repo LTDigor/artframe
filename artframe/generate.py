@@ -52,10 +52,10 @@ import urllib.request
 
 from PIL import Image
 
-from artframe import breaker, local_gen
+from artframe import breaker, config, local_gen
 from artframe.pipeline import cover
 
-BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
+BASE = config.home()
 CFG_PATH = os.path.join(BASE, "config.json")
 OUT_PATH = os.path.join(BASE, "current.jpg")
 LOCK_PATH = os.path.join(BASE, "generate.lock")
@@ -486,6 +486,7 @@ def main(argv: list | None = None) -> int:
                     help=f"для {STREAM_FLAG}: сколько картинок сделать и выйти "
                          f"(0 = бессрочно)")
     a = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    config.ensure()
     if a.stream:
         return run_stream(max(0, a.max))
     return run_once()

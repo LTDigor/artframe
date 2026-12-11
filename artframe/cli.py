@@ -30,13 +30,8 @@ import subprocess
 import sys
 import time
 
-from artframe import breaker, config, generate, local_gen
+from artframe import __version__, breaker, config, generate, local_gen
 
-BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
-CFG = os.path.join(BASE, "config.json")
-IMG = os.path.join(BASE, "current.jpg")
-HIST = os.path.join(BASE, "history")
-BREAKER = os.environ.get("ARTFRAME_BREAKER", os.path.join(BASE, "breaker.json"))
 UNIT = "artframe.service"
 MIN_EVERY = "30s"  # защита от rate limit Pollinations
 MULT = {"s": 1 / 60, "m": 1.0, "h": 60.0, "d": 1440.0}
@@ -114,16 +109,12 @@ def fmt_minutes(m: float) -> str:
 
 
 def load_cfg() -> dict:
-    with open(CFG) as f:
-        return json.load(f)
+    return config.load()
 
 
-def save_cfg(cfg: dict) -> None:
-    tmp = CFG + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, CFG)
+def breaker_path() -> str:
+    return (os.environ.get("ARTFRAME_BREAKER")
+            or os.path.join(config.home(), "breaker.json"))
 
 
 def sudo_systemctl(*args: str) -> int:
@@ -143,55 +134,80 @@ def cmd_set(a: argparse.Namespace) -> int:
         print("ошибка: --keep-mb не может быть отрицательным/NaN (0 = лимит выключен)",
               file=sys.stderr)
         return 2
-    cfg = load_cfg()
-    changed = []
-    if a.every is not None:
-        cfg["interval_minutes"] = a.every
-        changed.append(f"every={fmt_minutes(a.every)}")
-    if a.prompt is not None:
-        cfg["prompt"] = a.prompt
-        changed.append(f"prompt={a.prompt!r}")
-    if a.model is not None:
-        cfg["model"] = a.model
-        changed.append(f"model={a.model!r}")
-    if a.keep is not None:
-        cfg["history_count"] = a.keep
-        changed.append(f"keep={a.keep}")
-    if a.keep_mb is not None:
-        cfg["history_max_mb"] = a.keep_mb
-        changed.append(f"keep_mb={a.keep_mb}")
-    if a.provider is not None:
-        cfg["provider"] = a.provider
-        changed.append(f"provider={a.provider}")
-    if a.add_style is not None:
-        pool = list(cfg.get("style_pool", []))
-        pool.append(a.add_style.strip())
-        cfg["style_pool"] = pool
-        changed.append(f"+style (в пуле {len(pool)})")
-    if a.clear_styles:
-        cfg["style_pool"] = []
-        changed.append("пул стилей очищен")
-    if a.styles_n is not None:
-        cfg["styles_per_image"] = a.styles_n
-        changed.append(f"styles_per_image={a.styles_n}")
-    if a.groups is not None:
-        cfg["prompt_groups"] = a.groups
-        changed.append(f"слоты={len(a.groups)}")
-    if a.clear_groups:
-        cfg["prompt_groups"] = []
-        changed.append("слоты очищены")
-    if a.batch is not None:
-        cfg["images_per_batch"] = a.batch
-        changed.append(f"batch={a.batch}")
-    if a.local_mode is not None:
-        cfg["local_mode"] = a.local_mode
-        changed.append(f"local_mode={a.local_mode}")
-    if not changed:
-        print("нечего менять: укажите --every/--prompt/--model/--keep/--keep-mb/"
-              "--groups/--clear-groups/--batch/--local-mode", 
+    if a.add_style is not None and not a.add_style.strip():
+        print("ошибка: --add-style не может быть пустым", file=sys.stderr)
+        return 2
+    if a.add_style is not None and a.clear_styles:
+        print("ошибка: --add-style и --clear-styles взаимоисключающие",
               file=sys.stderr)
         return 2
-    save_cfg(cfg)
+    requested = [a.every is not None, a.prompt is not None, a.model is not None,
+                 a.keep is not None, a.keep_mb is not None, a.provider is not None,
+                 a.add_style is not None, a.clear_styles, a.styles_n is not None,
+                 a.groups is not None, a.clear_groups, a.batch is not None,
+                 a.local_mode is not None, a.sd_bin is not None,
+                 a.model_dir is not None]
+    if not any(requested):
+        print("нечего менять: укажите --every/--prompt/--model/--keep/--keep-mb/"
+              "--provider/--add-style/--clear-styles/--styles-per-image/--groups/"
+              "--clear-groups/--batch/--local-mode/--sd-bin/--model-dir",
+              file=sys.stderr)
+        return 2
+    changed = []
+
+    def mutate(cfg):
+        if a.every is not None:
+            cfg["interval_minutes"] = a.every
+            changed.append(f"every={fmt_minutes(a.every)}")
+        if a.prompt is not None:
+            cfg["prompt"] = a.prompt
+            changed.append(f"prompt={a.prompt!r}")
+        if a.model is not None:
+            cfg["model"] = a.model
+            changed.append(f"model={a.model!r}")
+        if a.keep is not None:
+            cfg["history_count"] = a.keep
+            changed.append(f"keep={a.keep}")
+        if a.keep_mb is not None:
+            cfg["history_max_mb"] = a.keep_mb
+            changed.append(f"keep_mb={a.keep_mb}")
+        if a.provider is not None:
+            cfg["provider"] = a.provider
+            changed.append(f"provider={a.provider}")
+        if a.add_style is not None:
+            pool = list(cfg.get("style_pool", []))
+            pool.append(a.add_style.strip())
+            cfg["style_pool"] = pool
+            changed.append(f"+style (в пуле {len(pool)})")
+        if a.clear_styles:
+            cfg["style_pool"] = []
+            changed.append("пул стилей очищен")
+        if a.styles_n is not None:
+            cfg["styles_per_image"] = a.styles_n
+            changed.append(f"styles_per_image={a.styles_n}")
+        if a.groups is not None:
+            cfg["prompt_groups"] = a.groups
+            changed.append(f"слоты={len(a.groups)}")
+        if a.clear_groups:
+            cfg["prompt_groups"] = []
+            changed.append("слоты очищены")
+        if a.batch is not None:
+            cfg["images_per_batch"] = a.batch
+            changed.append(f"batch={a.batch}")
+        if a.local_mode is not None:
+            cfg["local_mode"] = a.local_mode
+            changed.append(f"local_mode={a.local_mode}")
+        if a.sd_bin is not None:
+            cfg["local_sd_bin"] = os.path.expanduser(a.sd_bin)
+            changed.append(f"sd_bin={cfg['local_sd_bin']}")
+        if a.model_dir is not None:
+            name = str(cfg.get("local_model") or local_gen.DEFAULT_LOCAL_MODEL)
+            dirs = dict(cfg.get("local_model_dirs") or {})
+            dirs[name] = os.path.expanduser(a.model_dir)
+            cfg["local_model_dirs"] = dirs
+            changed.append(f"model_dir[{name}]={dirs[name]}")
+
+    config.update(mutate)
     print(f"конфиг обновлён: {', '.join(changed)}")
     print("scheduler подхватит в течение 5 с и сразу сгенерирует новую картинку")
     return 0
@@ -233,14 +249,17 @@ def cmd_add_prompt(a: argparse.Namespace) -> int:
     if not text:
         print("ошибка: промпт не может быть пустым", file=sys.stderr)
         return 2
-    cfg = load_cfg()
-    prompts = list(cfg.get("prompts", []))
-    prompts.append(text)
-    cfg["prompts"] = prompts
-    save_cfg(cfg)
+
+    def mutate(cfg):
+        prompts = list(cfg.get("prompts", []))
+        prompts.append(text)
+        cfg["prompts"] = prompts
+        return prompts
+
+    prompts = config.update(mutate)
     print(f"тема добавлена, в ротации {len(prompts)}:")
     _print_prompts(prompts)
-    if generate.normalize_groups(cfg):
+    if generate.normalize_groups(config.load()):
         print("внимание: слоты (artframe status) перекрывают ротацию тем")
     print("scheduler подхватит в течение 5 с")
     return 0
@@ -252,25 +271,33 @@ def cmd_del_prompt(a: argparse.Namespace) -> int:
     if not (1 <= a.n <= len(prompts)):
         print(f"ошибка: нет темы №{a.n} (в списке {len(prompts)})", file=sys.stderr)
         return 1
-    removed = prompts.pop(a.n - 1)
-    cfg["prompts"] = prompts
-    save_cfg(cfg)
+
+    def mutate(cfg):
+        # повторная проверка под lock'ом: список мог измениться между чтением и записью
+        ps = list(cfg.get("prompts", []))
+        if not (1 <= a.n <= len(ps)):
+            raise RuntimeError(f"нет темы №{a.n} (в списке {len(ps)})")
+        removed = ps.pop(a.n - 1)
+        cfg["prompts"] = ps
+        return removed, ps
+
+    try:
+        removed, prompts = config.update(mutate)
+    except RuntimeError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
     print(f"удалена тема: {removed!r}, осталось {len(prompts)}")
     return 0
 
 
 def cmd_clear_prompts(_a: argparse.Namespace) -> int:
-    cfg = load_cfg()
-    cfg["prompts"] = []
-    save_cfg(cfg)
+    config.update(lambda cfg: cfg.update(prompts=[]))
     print("ротация очищена — используется базовый prompt из set --prompt")
     return 0
 
 
 def cmd_clear_groups(_a: argparse.Namespace) -> int:
-    cfg = load_cfg()
-    cfg["prompt_groups"] = []
-    save_cfg(cfg)
+    config.update(lambda cfg: cfg.update(prompt_groups=[]))
     print("слоты очищены — снова работает ротация тем / базовый prompt")
     return 0
 
@@ -281,11 +308,14 @@ def cmd_add_group(a: argparse.Namespace) -> int:
     if not variants or any(not v for v in variants):
         print("ошибка: вариант слота не может быть пустым", file=sys.stderr)
         return 2
-    cfg = load_cfg()
-    groups = list(cfg.get("prompt_groups", []))
-    groups.append(variants)
-    cfg["prompt_groups"] = groups
-    save_cfg(cfg)
+
+    def mutate(cfg):
+        groups = list(cfg.get("prompt_groups", []))
+        groups.append(variants)
+        cfg["prompt_groups"] = groups
+        return groups
+
+    groups = config.update(mutate)
     print(f"слот добавлен, слотов {len(groups)}:")
     _print_groups(groups)
     print("scheduler подхватит в течение 5 с")
@@ -298,9 +328,20 @@ def cmd_del_group(a: argparse.Namespace) -> int:
     if not (1 <= a.n <= len(groups)):
         print(f"ошибка: нет слота №{a.n} (в списке {len(groups)})", file=sys.stderr)
         return 1
-    removed = groups.pop(a.n - 1)
-    cfg["prompt_groups"] = groups
-    save_cfg(cfg)
+
+    def mutate(cfg):
+        gs = list(cfg.get("prompt_groups", []))
+        if not (1 <= a.n <= len(gs)):
+            raise RuntimeError(f"нет слота №{a.n} (в списке {len(gs)})")
+        removed = gs.pop(a.n - 1)
+        cfg["prompt_groups"] = gs
+        return removed, gs
+
+    try:
+        removed, groups = config.update(mutate)
+    except RuntimeError as e:
+        print(f"ошибка: {e}", file=sys.stderr)
+        return 1
     print(f"удалён слот: {removed!r}, осталось {len(groups)}")
     return 0
 
@@ -346,6 +387,10 @@ def cmd_now(_a: argparse.Namespace) -> int:
 
 def cmd_status(_a: argparse.Namespace) -> int:
     cfg = load_cfg()
+    home = config.home()
+    img = os.path.join(home, "current.jpg")
+    hist = os.path.join(home, "history")
+    print(f"home:      {home}")
     print(f"interval:  {fmt_minutes(cfg['interval_minutes'])}")
     _print_base(cfg)
     print(f"model:     {cfg.get('model') or '(default)'}")
@@ -355,7 +400,7 @@ def cmd_status(_a: argparse.Namespace) -> int:
     print_batch(cfg)
     try:
         open_seconds = float(cfg.get("breaker_open_seconds", 900))
-        st = breaker.load_state(BREAKER, time.time(), open_seconds)
+        st = breaker.load_state(breaker_path(), time.time(), open_seconds)
         extra = ""
         if st["state"] == "open":
             left = max(0, int(st["opened_at"] + open_seconds - time.time()))
@@ -373,13 +418,13 @@ def cmd_status(_a: argparse.Namespace) -> int:
         state = "unknown (no systemctl)"
     print(f"{UNIT}: {state}")
     try:
-        age = time.time() - os.path.getmtime(IMG)
+        age = time.time() - os.path.getmtime(img)
         print(f"current.jpg: обновлён {int(age // 60)} мин {int(age % 60)} с назад "
-              f"({os.path.getsize(IMG)} bytes)")
+              f"({os.path.getsize(img)} bytes)")
     except OSError:
         print("current.jpg: ещё не создан")
     try:
-        files = [os.path.join(HIST, n) for n in os.listdir(HIST)]
+        files = [os.path.join(hist, n) for n in os.listdir(hist)]
         total = sum(os.path.getsize(f) for f in files)
         print(f"history/: {len(files)} файлов, {total / 1024 / 1024:.1f} МБ")
     except OSError:
@@ -388,10 +433,16 @@ def cmd_status(_a: argparse.Namespace) -> int:
 
 
 def cmd_on(_a: argparse.Namespace) -> int:
+    if sys.platform == "darwin":
+        print("на macOS systemd-сервиса нет — запускайте вручную: artframe run")
+        return 2
     return sudo_systemctl("enable", "--now", UNIT)
 
 
 def cmd_off(_a: argparse.Namespace) -> int:
+    if sys.platform == "darwin":
+        print("на macOS systemd-сервиса нет — закройте окно artframe run")
+        return 2
     return sudo_systemctl("disable", "--now", UNIT)
 
 
@@ -404,6 +455,8 @@ def main(argv=None) -> int:
         prog="artframe", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.add_argument("--version", action="version",
+                   version=f"artframe {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("set", help="установить интервал/промпт/модель/лимиты истории")
@@ -438,6 +491,10 @@ def main(argv=None) -> int:
                     dest="local_mode",
                     help="server: резидентный sd-server (дефолт, модель грузится раз "
                          "на пачку); cli: sd-cli на каждую картинку")
+    sp.add_argument("--sd-bin", default=None, dest="sd_bin",
+                    help="путь к бинарнику sd-cli (stable-diffusion.cpp)")
+    sp.add_argument("--model-dir", default=None, dest="model_dir",
+                    help="каталог весов локальной модели (gguf/safetensors + vae)")
     sp.set_defaults(fn=cmd_set)
 
     sp = sub.add_parser("add-prompt", help="добавить тему в ротацию")
@@ -479,6 +536,7 @@ def main(argv=None) -> int:
     sp.set_defaults(fn=cmd_logs)
 
     a = p.parse_args(argv)
+    config.ensure()  # home и config.json из example — до любой команды
     return a.fn(a)
 
 

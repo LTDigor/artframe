@@ -27,7 +27,7 @@ import time
 
 from artframe import config, generate  # общие пути, pending/, история — не дублируем ради одного вызова
 
-BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
+BASE = config.home()
 CFG = os.path.join(BASE, "config.json")
 TICK = float(os.environ.get("ARTFRAME_TICK", "5"))
 RETRY_AFTER_FAILURE = float(os.environ.get("ARTFRAME_RETRY", "60"))
@@ -197,6 +197,7 @@ def describe(cfg: dict) -> str:
 def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
+    config.ensure()
     try:
         cfg = load_cfg()
     except Exception as e:

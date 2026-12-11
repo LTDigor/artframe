@@ -26,7 +26,7 @@ from PIL import Image, ImageDraw
 
 from artframe import config
 
-BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
+BASE = config.home()
 IMG = os.path.join(BASE, "current.jpg")
 W, H = 480, 320
 POLL_MS = 1500

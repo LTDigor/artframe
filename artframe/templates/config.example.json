@@ -1,16 +1,9 @@
 {
+  "config_version": 1,
   "interval_minutes": 10.0,
   "prompt": "majestic wise ancient tree with a subtle face in the bark, mystical forest, soft magical light, fantasy digital painting, detailed, 3:2 composition",
-  "model": "flux",
-  "history_count": 10,
-  "history_max_mb": 512,
-  "provider": "auto",
-  "images_per_batch": 10,
-  "local_mode": "server",
-  "breaker_fail_threshold": 3,
-  "breaker_open_seconds": 900,
-  "local_sd_bin": "/home/ltdigor/stable-diffusion.cpp/build/bin/sd-cli",
-  "local_model_dir": "/home/ltdigor/models/qwen-image-2.1-turbo",
+  "prompts": [],
+  "prompt_groups": [],
   "style_pool": [
     "at dawn",
     "at golden hour",
@@ -32,6 +25,23 @@
     "misty morning haze"
   ],
   "styles_per_image": 2,
-  "prompts": [],
-  "prompt_groups": []
+  "model": "flux",
+  "provider": "auto",
+  "images_per_batch": 10,
+  "local_mode": "server",
+  "local_model": "qwen-image-2.1-turbo",
+  "local_sd_bin": null,
+  "local_model_dirs": {
+    "qwen-image-2.1-turbo": null,
+    "sdxl-lightning-4step": null
+  },
+  "monitor": null,
+  "screen_w": null,
+  "screen_h": null,
+  "gen_w": null,
+  "gen_h": null,
+  "breaker_fail_threshold": 3,
+  "breaker_open_seconds": 900,
+  "history_count": 10,
+  "history_max_mb": 512
 }

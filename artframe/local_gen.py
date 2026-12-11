@@ -34,6 +34,7 @@ import atexit
 import base64
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -41,15 +42,39 @@ import time
 import urllib.error
 import urllib.request
 
-DEFAULT_SD_BIN = "/home/ltdigor/stable-diffusion.cpp/build/bin/sd-cli"
-DEFAULT_MODEL_DIR = "/home/ltdigor/models/qwen-image-2.1-turbo"
+from artframe import config
+
+DEFAULT_LOCAL_MODEL = "qwen-image-2.1-turbo"
 LOCAL_TIMEOUT = 1800   # 30 мин hard limit: CPU-режим может быть медленным
 W, H = 960, 640        # как API: генерим 3:2, pipeline.cover дожмёт до 480x320
+
+
+def resolve_sd_bin(cfg: dict) -> str:
+    """Путь к sd-cli: конфиг → PATH → понятная ошибка (никаких зашитых путей)."""
+    p = cfg.get("local_sd_bin") or shutil.which("sd-cli")
+    if not p:
+        raise RuntimeError(
+            "local_sd_bin не задан: artframe set --sd-bin /path/to/sd-cli")
+    return p
+
+
+def resolve_model_dir(cfg: dict) -> str:
+    """Каталог весов: local_model_dirs[текущая модель], легаси local_model_dir."""
+    name = str(cfg.get("local_model") or DEFAULT_LOCAL_MODEL)
+    dirs = cfg.get("local_model_dirs") or {}
+    d = dirs.get(name)
+    if not d and name == DEFAULT_LOCAL_MODEL:
+        d = cfg.get("local_model_dir")  # легаси-ключ из старых конфигов
+    if not d:
+        raise RuntimeError(
+            f"каталог весов модели {name!r} не задан: "
+            f"artframe set --local-model {name} --model-dir /path/to/weights")
+    return os.path.expanduser(d)
 
 SERVER_PORTS = tuple(range(8765, 8776))   # только 127.0.0.1, один порт на сервер
 READY_TIMEOUT = float(os.environ.get("ARTFRAME_SD_READY_TIMEOUT", "900"))
 GEN_TIMEOUT = float(os.environ.get("ARTFRAME_SD_GEN_TIMEOUT", "1800"))
-BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
+BASE = config.home()
 SD_LOG = os.path.join(BASE, "sd-server.log")
 MODES = ("server", "cli")
 
@@ -103,9 +128,9 @@ def sd_server_bin(cfg: dict) -> str:
     explicit = cfg.get("local_sd_server_bin")
     if explicit:
         return explicit
-    guess = os.path.join(os.path.dirname(cfg.get("local_sd_bin") or DEFAULT_SD_BIN),
-                         "sd-server")
-    return guess if os.path.exists(guess) else (cfg.get("local_sd_bin") or DEFAULT_SD_BIN)
+    sd_bin = resolve_sd_bin(cfg)
+    guess = os.path.join(os.path.dirname(sd_bin), "sd-server")
+    return guess if os.path.exists(guess) else sd_bin
 
 
 def is_server_running() -> bool:
@@ -182,7 +207,7 @@ def start_server(cfg: dict) -> None:
     global _proc, _port
     stop_server()
     srv = sd_server_bin(cfg)
-    model_dir = cfg.get("local_model_dir") or DEFAULT_MODEL_DIR
+    model_dir = resolve_model_dir(cfg)
     if not os.path.exists(srv):
         raise RuntimeError(f"sd server binary not found: {srv}")
     last = None
@@ -266,8 +291,8 @@ def run_local_server(cfg: dict, prompt: str, seed: int) -> bytes:
 
 def run_local_cli(cfg: dict, prompt: str, seed: int) -> bytes:
     """Прежний one-shot: sd-cli на одну картинку (модели грузятся заново)."""
-    sd_bin = cfg.get("local_sd_bin") or DEFAULT_SD_BIN
-    model_dir = cfg.get("local_model_dir") or DEFAULT_MODEL_DIR
+    sd_bin = resolve_sd_bin(cfg)
+    model_dir = resolve_model_dir(cfg)
     with tempfile.TemporaryDirectory(prefix="artframe_local_") as td:
         out = os.path.join(td, "out.png")
         cmd = build_sd_command(sd_bin, model_dir, prompt, out, seed)
