@@ -36,7 +36,8 @@ MIN_INTERVAL_MIN = float(os.environ.get("ARTFRAME_MIN_INTERVAL", "0.5"))
 IMAGE_PREFIX = "#IMAGE\t"
 # изменения этих ключей делают уже сгенерированную пачку неактуальной
 PROMPT_KEYS = ("prompt", "prompts", "prompt_groups", "style_pool",
-               "styles_per_image", "model", "provider", "local_mode")
+               "styles_per_image", "model", "provider", "local_mode",
+               "local_model", "local_model_dirs")
 
 _stop = False
 

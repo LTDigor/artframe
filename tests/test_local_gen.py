@@ -20,7 +20,8 @@ from artframe import local_gen  # noqa: E402
 
 class TestBuildCommand(unittest.TestCase):
     def test_turbo_settings_are_exact(self):
-        cmd = local_gen.build_sd_command("/opt/sd", "/m", "a wise tree", "/tmp/o.png", 42)
+        p = local_gen.MODEL_PROFILES["qwen-image-2.1-turbo"]
+        cmd = local_gen.build_sd_command("/opt/sd", "/m", p, "a wise tree", "/tmp/o.png", 42)
         self.assertEqual(cmd[0], "/opt/sd")
         pairs = dict(zip(cmd, cmd[1:]))  # соседние пары --flag value
         self.assertEqual(pairs["--steps"], "8")
@@ -34,7 +35,8 @@ class TestBuildCommand(unittest.TestCase):
         self.assertEqual(pairs["-o"], "/tmp/o.png")
 
     def test_model_paths_from_dir(self):
-        cmd = local_gen.build_sd_command("/opt/sd", "/m", "x", "/tmp/o.png", 1)
+        p = local_gen.MODEL_PROFILES["qwen-image-2.1-turbo"]
+        cmd = local_gen.build_sd_command("/opt/sd", "/m", p, "x", "/tmp/o.png", 1)
         joined = " ".join(cmd)
         self.assertIn("/m/qwen-image-2.1-turbo-Q4_K_M.gguf", joined)
         self.assertIn("/m/qwen3vl-8b-q4_k_xl.gguf", joined)
@@ -42,6 +44,51 @@ class TestBuildCommand(unittest.TestCase):
         self.assertIn("--diffusion-model", cmd)
         self.assertIn("--llm", cmd)
         self.assertIn("--vae", cmd)
+
+
+class TestModelProfiles(unittest.TestCase):
+    def test_default_is_qwen(self):
+        self.assertEqual(local_gen.local_model_name({}), "qwen-image-2.1-turbo")
+
+    def test_unknown_local_model_rejected(self):
+        with self.assertRaises(RuntimeError):
+            local_gen.local_model_name({"local_model": "midjourney"})
+
+    def test_model_dir_from_map(self):
+        cfg = {"local_model": "sdxl-lightning-4step",
+               "local_model_dirs": {"sdxl-lightning-4step": "/m/sdxl"}}
+        self.assertEqual(local_gen.resolve_model_dir(cfg), "/m/sdxl")
+
+    def test_model_dir_legacy_for_qwen(self):
+        self.assertEqual(local_gen.resolve_model_dir({"local_model_dir": "/m/qwen"}),
+                         "/m/qwen")
+
+    def test_model_dir_missing_raises(self):
+        with self.assertRaises(RuntimeError):
+            local_gen.resolve_model_dir({"local_model": "sdxl-lightning-4step"})
+
+    def test_gen_wh_profile_default_and_override(self):
+        p = local_gen.MODEL_PROFILES["sdxl-lightning-4step"]
+        self.assertEqual(local_gen.gen_wh({}, p), (p["gen_w"], p["gen_h"]))
+        self.assertEqual(local_gen.gen_wh({"gen_w": 1024, "gen_h": 768}, p), (1024, 768))
+        self.assertEqual(local_gen.gen_wh({"gen_w": "abc"}, p), (p["gen_w"], p["gen_h"]))
+
+    def test_qwen_command_keeps_exact_params(self):
+        p = local_gen.MODEL_PROFILES["qwen-image-2.1-turbo"]
+        cmd = " ".join(local_gen.build_sd_command("/bin/sd-cli", "/m", p, "cat", "/o.png", 7))
+        for expect in ("--sigmas qwen-image-2.1-turbo", "--steps 8", "--cfg-scale 1.0",
+                       "--sampling-method euler", "qwen-image-2.1-turbo-Q4_K_M.gguf",
+                       "qwen3vl-8b-q4_k_xl.gguf", "qwen-image-2.1-vae.safetensors",
+                       "--width 960 --height 640"):
+            self.assertIn(expect, cmd)
+
+    def test_sdxl_command(self):
+        p = local_gen.MODEL_PROFILES["sdxl-lightning-4step"]
+        cmd = local_gen.build_sd_command("/bin/sd-cli", "/m", p, "cat", "/o.png", 7)
+        joined = " ".join(cmd)
+        self.assertIn("--ckpt /m/sdxl_lightning_4step.safetensors", joined)
+        self.assertIn("--steps 4", joined)
+        self.assertEqual(cmd[-6:], ["--seed", "7", "-p", "cat", "-o", "/o.png"])
 
 
 class TestRunLocal(unittest.TestCase):
@@ -101,7 +148,8 @@ class TestResidentServer(unittest.TestCase):
         self.assertEqual(local_gen.sd_server_bin(cfg), "/nonexistent/dir/sd-cli")
 
     def test_build_server_command(self):
-        cmd = local_gen.build_server_command("/opt/sd-server", "/m", 8765)
+        p = local_gen.MODEL_PROFILES["qwen-image-2.1-turbo"]
+        cmd = local_gen.build_server_command("/opt/sd-server", "/m", 8765, p)
         pairs = dict(zip(cmd, cmd[1:]))
         self.assertEqual(pairs["--listen-port"], "8765")
         self.assertEqual(pairs["--listen-ip"], "127.0.0.1")
@@ -113,7 +161,8 @@ class TestResidentServer(unittest.TestCase):
         self.assertNotIn("-o", cmd)
 
     def test_one_shot_command_unchanged(self):
-        cmd = local_gen.build_sd_command("/opt/sd", "/m", "tree", "/tmp/o.png", 7)
+        p = local_gen.MODEL_PROFILES["qwen-image-2.1-turbo"]
+        cmd = local_gen.build_sd_command("/opt/sd", "/m", p, "tree", "/tmp/o.png", 7)
         pairs = dict(zip(cmd, cmd[1:]))
         self.assertEqual((pairs["-p"], pairs["-o"], pairs["--seed"]),
                          ("tree", "/tmp/o.png", "7"))

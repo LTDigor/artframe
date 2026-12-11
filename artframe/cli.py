@@ -15,6 +15,7 @@
   artframe add-group "Крош" "Ежик"        # один слот: варианты словами через пробел
   artframe del-group 1 | clear-groups     # убрать слот по номеру / очистить все слоты
   artframe now            # сгенерировать немедленно (не сбрасывая таймер)
+  artframe prompts [-n 30]  # журнал промптов последних генераций
   artframe status         # конфиг, состояние сервиса, возраст картинки, история
   artframe on | off       # включить/выключить (systemctl enable/disable --now)
   artframe logs [-n 50]   # журнал сервиса
@@ -154,13 +155,13 @@ def cmd_set(a: argparse.Namespace) -> int:
                  a.add_style is not None, a.clear_styles, a.styles_n is not None,
                  a.groups is not None, a.clear_groups, a.batch is not None,
                  a.local_mode is not None, a.sd_bin is not None,
-                 a.model_dir is not None, a.monitor is not None,
-                 a.resolution is not None]
+                 a.model_dir is not None, a.local_model is not None,
+                 a.monitor is not None, a.resolution is not None]
     if not any(requested):
         print("нечего менять: укажите --every/--prompt/--model/--keep/--keep-mb/"
               "--provider/--add-style/--clear-styles/--styles-per-image/--groups/"
               "--clear-groups/--batch/--local-mode/--sd-bin/--model-dir/"
-              "--monitor/--resolution",
+              "--local-model/--monitor/--resolution",
               file=sys.stderr)
         return 2
     changed = []
@@ -210,8 +211,12 @@ def cmd_set(a: argparse.Namespace) -> int:
         if a.sd_bin is not None:
             cfg["local_sd_bin"] = os.path.expanduser(a.sd_bin)
             changed.append(f"sd_bin={cfg['local_sd_bin']}")
+        if a.local_model is not None:
+            cfg["local_model"] = a.local_model
+            changed.append(f"local_model={a.local_model}")
         if a.model_dir is not None:
-            name = str(cfg.get("local_model") or local_gen.DEFAULT_LOCAL_MODEL)
+            name = a.local_model or str(cfg.get("local_model")
+                                        or local_gen.DEFAULT_LOCAL_MODEL)
             dirs = dict(cfg.get("local_model_dirs") or {})
             dirs[name] = os.path.expanduser(a.model_dir)
             cfg["local_model_dirs"] = dirs
@@ -378,7 +383,9 @@ def print_batch(cfg: dict) -> None:
     every = float(cfg.get("interval_minutes", 10))
     print(f"batch:     {n} шт вперёд (~{fmt_minutes(n * every)} на пачку), "
           f"показ раз в {fmt_minutes(every)}")
-    print(f"local:     {cfg.get('local_mode', 'server')} (веса держим в памяти)")
+    print(f"local:     {cfg.get('local_mode', 'server')} "
+          f"(модель {cfg.get('local_model') or local_gen.DEFAULT_LOCAL_MODEL}, "
+          f"веса держим в памяти)")
     pend = generate.pending_files()
     if pend:
         try:
@@ -428,6 +435,29 @@ def cmd_run(_a: argparse.Namespace) -> int:
     from artframe import app  # лениво: SDL2 нужен только viewer'у
     config.ensure()
     return app.main()
+
+
+def cmd_prompts(a: argparse.Namespace) -> int:
+    """Журнал сгенерированных промптов (prompts.jsonl в ARTFRAME_HOME)."""
+    path = generate.journal_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()[-a.n:]
+    except OSError:
+        print("журнала промптов ещё нет (появится после первой генерации)")
+        return 1
+    if not lines:
+        print("журнал пуст")
+        return 1
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        t = time.strftime("%d.%m %H:%M", time.localtime(e.get("ts", 0)))
+        print(f"{t}  [{e.get('provider', '?')}/{e.get('model') or '-'}]  "
+              f"{e.get('prompt', '')}")
+    return 0
 
 
 def cmd_status(_a: argparse.Namespace) -> int:
@@ -539,6 +569,10 @@ def main(argv=None) -> int:
                     dest="local_mode",
                     help="server: резидентный sd-server (дефолт, модель грузится раз "
                          "на пачку); cli: sd-cli на каждую картинку")
+    sp.add_argument("--local-model", choices=list(local_gen.MODEL_PROFILES), default=None,
+                    dest="local_model",
+                    help="локальная модель (веса скачиваются отдельно; каталог весов — "
+                         "--model-dir, у каждой модели свой)")
     sp.add_argument("--sd-bin", default=None, dest="sd_bin",
                     help="путь к бинарнику sd-cli (stable-diffusion.cpp)")
     sp.add_argument("--model-dir", default=None, dest="model_dir",
@@ -581,6 +615,10 @@ def main(argv=None) -> int:
 
     sp = sub.add_parser("run", help="полноэкранное окно на выбранном мониторе (вручную)")
     sp.set_defaults(fn=cmd_run)
+
+    sp = sub.add_parser("prompts", help="журнал промптов последних генераций")
+    sp.add_argument("-n", type=int, default=30, help="сколько последних записей показать")
+    sp.set_defaults(fn=cmd_prompts)
 
     sp = sub.add_parser("status", help="конфиг и состояние")
     sp.set_defaults(fn=cmd_status)

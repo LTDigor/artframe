@@ -46,7 +46,54 @@ from artframe import config
 
 DEFAULT_LOCAL_MODEL = "qwen-image-2.1-turbo"
 LOCAL_TIMEOUT = 1800   # 30 мин hard limit: CPU-режим может быть медленным
-W, H = 960, 640        # как API: генерим 3:2, pipeline.cover дожмёт до 480x320
+
+# Точные параметры дистиллятов — НЕ менять (сломанные картинки при других настройках).
+# Qwen: 8 шагов, CFG 1.0, --sigmas qwen-image-2.1-turbo, euler.
+# SDXL-Lightning: 4 шага, CFG 0, euler + sgm_uniform (trailing timesteps).
+# Флаги Lightning сверить с docs/sdxl_lightning.md в leejet/stable-diffusion.cpp
+# перед первым запуском на сервере (задача 7.4) — имена опций sd.cpp могут отличаться.
+MODEL_PROFILES = {
+    "qwen-image-2.1-turbo": {
+        "model_flags": [
+            ("--diffusion-model", "qwen-image-2.1-turbo-Q4_K_M.gguf"),
+            ("--llm", "qwen3vl-8b-q4_k_xl.gguf"),
+            ("--vae", "qwen-image-2.1-vae.safetensors"),
+        ],
+        "args": ["--sigmas", "qwen-image-2.1-turbo", "--steps", "8",
+                 "--cfg-scale", "1.0", "--sampling-method", "euler"],
+        "request": {"steps": 8, "cfg_scale": 1.0, "sampler_name": "Euler"},
+        "gen_w": 960, "gen_h": 640,   # 3:2, pipeline.cover дожмёт до экрана
+    },
+    "sdxl-lightning-4step": {
+        "model_flags": [("--ckpt", "sdxl_lightning_4step.safetensors")],
+        "args": ["--steps", "4", "--cfg-scale", "0",
+                 "--sampling-method", "euler", "--schedule", "sgm_uniform"],
+        "request": {"steps": 4, "cfg_scale": 0.0, "sampler_name": "Euler"},
+        "gen_w": 1216, "gen_h": 832,   # SDXL-бакет ~3:2
+    },
+}
+
+
+def local_model_name(cfg: dict) -> str:
+    name = str(cfg.get("local_model") or DEFAULT_LOCAL_MODEL)
+    if name not in MODEL_PROFILES:
+        raise RuntimeError(f"unknown local_model: {name!r} "
+                           f"(доступны: {', '.join(MODEL_PROFILES)})")
+    return name
+
+
+def profile_of(cfg: dict) -> dict:
+    return MODEL_PROFILES[local_model_name(cfg)]
+
+
+def gen_wh(cfg: dict, profile: dict) -> tuple:
+    """Размер локальной генерации: gen_w/gen_h из конфига либо дефолт профиля."""
+    try:
+        w = int(cfg.get("gen_w") or profile["gen_w"])
+        h = int(cfg.get("gen_h") or profile["gen_h"])
+    except (TypeError, ValueError):
+        w, h = profile["gen_w"], profile["gen_h"]
+    return w, h
 
 
 def resolve_sd_bin(cfg: dict) -> str:
@@ -80,6 +127,7 @@ MODES = ("server", "cli")
 
 _proc: subprocess.Popen | None = None
 _port: int = 0
+_loaded_model: str = ""    # имя модели загруженного резидентного сервера
 _stats: dict = {"startup_s": 0.0, "first_gen_s": 0.0, "gen_s": [], "starts": 0}
 
 
@@ -91,33 +139,29 @@ def _stop_at_exit() -> None:
 atexit.register(_stop_at_exit)
 
 
-def build_sd_command(sd_bin: str, model_dir: str, prompt: str,
-                     out_path: str, seed: int, width: int = W, height: int = H) -> list:
-    """Флаги модели — общие для sd-cli и sd-server (one-shot рисует -p/-o сам)."""
-    cmd = [
-        sd_bin,
-        "--diffusion-model", os.path.join(model_dir, "qwen-image-2.1-turbo-Q4_K_M.gguf"),
-        "--llm", os.path.join(model_dir, "qwen3vl-8b-q4_k_xl.gguf"),
-        "--vae", os.path.join(model_dir, "qwen-image-2.1-vae.safetensors"),
-        "--sigmas", "qwen-image-2.1-turbo",
-        "--steps", "8",
-        "--cfg-scale", "1.0",
-        "--sampling-method", "euler",
-        "--width", str(width),
-        "--height", str(height),
-    ]
+def build_sd_command(sd_bin: str, model_dir: str, profile: dict, prompt: str,
+                     out_path: str, seed: int,
+                     width: int | None = None, height: int | None = None) -> list:
+    """Флаги модели — из профиля (общие для sd-cli и sd-server)."""
+    cmd = [sd_bin]
+    for flag, fname in profile["model_flags"]:
+        cmd += [flag, os.path.join(model_dir, fname)]
+    cmd += list(profile["args"])
+    cmd += ["--width", str(width or profile["gen_w"]),
+            "--height", str(height or profile["gen_h"])]
     if out_path:  # one-shot: промпт и файл вывода нужны; серверу — нет
         cmd += ["--seed", str(seed), "-p", prompt, "-o", out_path]
     return cmd
 
 
-def build_server_command(sd_server_bin: str, model_dir: str, port: int) -> list:
+def build_server_command(sd_server_bin: str, model_dir: str, port: int,
+                         profile: dict) -> list:
     """Резидентный сервер: те же флаги модели, промпт/seed — из HTTP-запроса.
 
     --weight-residency-ttl -1 = веса не выгружать: цель фичи в том, чтобы модель
     не гонять туда-сюда между картинками пачки. Освободить память — `stop` сервиса.
     """
-    cmd = build_sd_command(sd_server_bin, model_dir, "", "", 0)
+    cmd = build_sd_command(sd_server_bin, model_dir, profile, "", "", 0)
     cmd += ["--listen-ip", "127.0.0.1", "--listen-port", str(port),
             "--weight-residency-ttl", "-1"]
     return cmd
@@ -149,8 +193,8 @@ def server_info() -> dict:
 
 def stop_server() -> None:
     """Снять резидентный сервер (всю process group: Vulkan-потомки тоже умрут)."""
-    global _proc, _port
-    p, _proc, _port = _proc, None, 0
+    global _proc, _port, _loaded_model
+    p, _proc, _port, _loaded_model = _proc, None, 0, ""
     if p is None or p.poll() is not None:
         return
 
@@ -204,9 +248,10 @@ def start_server(cfg: dict) -> None:
     Загрузка весов в RAM/VRAM ленивая — её оплачивает первая генерация,
     поэтому её время отдельно кладём в _stats["first_gen_s"].
     """
-    global _proc, _port
+    global _proc, _port, _loaded_model
     stop_server()
     srv = sd_server_bin(cfg)
+    profile = profile_of(cfg)
     model_dir = resolve_model_dir(cfg)
     if not os.path.exists(srv):
         raise RuntimeError(f"sd server binary not found: {srv}")
@@ -218,9 +263,10 @@ def start_server(cfg: dict) -> None:
         log = open(SD_LOG, "ab", buffering=0)
         t0 = time.time()
         try:
-            proc = subprocess.Popen(build_server_command(srv, model_dir, port),
-                                    stdout=log, stderr=subprocess.STDOUT,
-                                    start_new_session=True, cwd=model_dir)
+            proc = subprocess.Popen(
+                build_server_command(srv, model_dir, port, profile),
+                stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True, cwd=model_dir)
         except OSError as e:
             log.close()
             _port = 0
@@ -241,8 +287,10 @@ def start_server(cfg: dict) -> None:
             _proc, _stats["startup_s"] = proc, time.time() - t0
             _stats["starts"] += 1
             _stats["gen_s"] = []
+            _loaded_model = local_model_name(cfg)
             print(f"local: sd-server готов на :{port} за {_stats['startup_s']:.1f}s "
-                  f"(pid {proc.pid}, веса держим в памяти, лог {SD_LOG})", flush=True)
+                  f"(pid {proc.pid}, модель {_loaded_model}, веса держим в памяти, "
+                  f"лог {SD_LOG})", flush=True)
             log.close()
             return
         log.close()
@@ -269,12 +317,15 @@ def _post_txt2img(payload: dict) -> bytes:
 def run_local_server(cfg: dict, prompt: str, seed: int) -> bytes:
     """Одна картинка через резидентный сервер. Сбой = убить сервер (перезапустится сам)."""
     try:
+        if is_server_running() and _loaded_model != local_model_name(cfg):
+            stop_server()  # сменили модель (set --local-model) — перезагружаем сервер
         if not is_server_running():
             start_server(cfg)
+        profile = profile_of(cfg)
+        w, h = gen_wh(cfg, profile)
         t0 = time.time()
         data = _post_txt2img({"prompt": prompt, "negative_prompt": "", "seed": int(seed),
-                              "width": W, "height": H, "steps": 8, "cfg_scale": 1.0,
-                              "sampler_name": "Euler"})
+                              "width": w, "height": h, **profile["request"]})
         dt = time.time() - t0
         _stats["gen_s"].append(dt)
         _stats["gen_s"] = _stats["gen_s"][-50:]
@@ -292,10 +343,12 @@ def run_local_server(cfg: dict, prompt: str, seed: int) -> bytes:
 def run_local_cli(cfg: dict, prompt: str, seed: int) -> bytes:
     """Прежний one-shot: sd-cli на одну картинку (модели грузятся заново)."""
     sd_bin = resolve_sd_bin(cfg)
+    profile = profile_of(cfg)
     model_dir = resolve_model_dir(cfg)
+    w, h = gen_wh(cfg, profile)
     with tempfile.TemporaryDirectory(prefix="artframe_local_") as td:
         out = os.path.join(td, "out.png")
-        cmd = build_sd_command(sd_bin, model_dir, prompt, out, seed)
+        cmd = build_sd_command(sd_bin, model_dir, profile, prompt, out, seed, w, h)
         t0 = time.time()
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=LOCAL_TIMEOUT)

@@ -75,6 +75,8 @@ MAX_RESPONSE_BYTES = int(os.environ.get("ARTFRAME_MAX_RESPONSE", str(64 * 1024 *
 RATE_LIMIT_CODES = (402, 429)
 RETRY_AFTER_CAP = float(os.environ.get("ARTFRAME_RETRY_AFTER_CAP", "120"))
 MAX_RATE_WAITS = int(os.environ.get("ARTFRAME_MAX_RATE_WAITS", "60"))  # потолок ожиданий лимита на одну картинку
+JOURNAL_MAX_BYTES = 4 * 1024 * 1024   # prompts.jsonl больше — подрезаем хвост
+JOURNAL_TAIL_LINES = 2500
 DEFAULT_BATCH = 10           # картинок генерировать вперёд (config images_per_batch)
 MAX_BATCH = 50               # потолок: больше — бессмысленно (конфиг hot-reload'ится)
 CONFIG_RETRY = float(os.environ.get("ARTFRAME_CONFIG_RETRY", "10"))
@@ -103,6 +105,10 @@ def load_cfg() -> dict:
     if local_mode not in local_gen.MODES:
         raise ValueError(f"unknown local_mode: {local_mode!r} "
                          f"(ожидался один из {local_gen.MODES})")
+    try:
+        local_gen.local_model_name(cfg)  # unknown local_model -> ValueError
+    except RuntimeError as e:
+        raise ValueError(str(e)) from e
     return cfg
 
 
@@ -307,8 +313,12 @@ REGISTRY = {"pollinations": _pollinations_bytes, "local": _local_bytes}
 PROVIDERS = ("auto", *REGISTRY)
 
 
-def generate_bytes(cfg: dict) -> bytes:
-    """Выбор провайдера; в auto — breaker-логика и немедленный локальный fallback."""
+def generate_bytes(cfg: dict) -> tuple:
+    """Выбор провайдера; в auto — breaker-логика и немедленный локальный fallback.
+
+    Возвращает (data, meta): meta = {"prompt": составной промпт,
+    "provider": фактически сработавший провайдер} — для журнала prompts.jsonl.
+    """
     provider = cfg.get("provider", "auto")
     prompt = compose_prompt(cfg)
     print(f"prompt: {prompt}", flush=True)
@@ -316,7 +326,7 @@ def generate_bytes(cfg: dict) -> bytes:
         fn = REGISTRY.get(provider)
         if fn is None:
             raise RuntimeError(f"unknown provider: {provider!r} (доступны {PROVIDERS})")
-        return fn(cfg, prompt)
+        return fn(cfg, prompt), {"prompt": prompt, "provider": provider}
 
     # auto
     open_seconds = float(cfg.get("breaker_open_seconds", breaker.DEFAULT_OPEN_SECONDS))
@@ -332,11 +342,38 @@ def generate_bytes(cfg: dict) -> bytes:
                   f" -> local fallback", flush=True)
         else:
             breaker.save_state(BREAKER_PATH, breaker.record_success(st, time.time()))
-            return data
+            return data, {"prompt": prompt, "provider": "pollinations"}
     else:
         left = max(0, int(st["opened_at"] + open_seconds - time.time()))
         print(f"breaker OPEN - skipping API, local generation (probe in {left}s)", flush=True)
-    return local_gen.run_local(cfg, prompt, random.randint(1, 10**9))
+    return (local_gen.run_local(cfg, prompt, random.randint(1, 10**9)),
+            {"prompt": prompt, "provider": "local"})
+
+
+def journal_path() -> str:
+    return os.environ.get("ARTFRAME_JOURNAL", os.path.join(BASE, "prompts.jsonl"))
+
+
+def journal_append(prompt: str, provider_used: str, cfg: dict, image: str) -> None:
+    """Журнал генераций: одна JSON-строка на картинку. Best-effort: сбой записи
+    журнала не отменяет уже показанную картинку."""
+    try:
+        entry = {"ts": round(time.time(), 1), "prompt": prompt,
+                 "provider": provider_used,
+                 "model": ((cfg.get("local_model") or "qwen-image-2.1-turbo")
+                           if provider_used == "local"
+                           else (cfg.get("model") or "flux")),
+                 "image": os.path.basename(image)}
+        path = journal_path()
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if os.path.getsize(path) > JOURNAL_MAX_BYTES:  # дешёвое подрезание хвоста
+            with open(path, encoding="utf-8") as f:
+                tail = f.readlines()[-JOURNAL_TAIL_LINES:]
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(tail)
+    except OSError as e:
+        print(f"warning: journal: {e}", file=sys.stderr, flush=True)
 
 
 def process(data: bytes, size: tuple | None = None) -> bytes:
@@ -508,8 +545,9 @@ def run_stream(max_images: int = 0) -> int:
             continue
         t0 = time.time()
         try:
-            data = generate_bytes(cfg)
+            data, meta = generate_bytes(cfg)
             path = write_pending(process(data, config.screen_size(cfg)))
+            journal_append(meta["prompt"], meta["provider"], cfg, path)
         except Exception as e:
             last_err = f"image: {e}"
             print(f"stream: image failed, retry in {FAILURE_RETRY:.0f}s: {e}",
@@ -550,11 +588,12 @@ def run_locked() -> int:
         print(f"config error, keeping previous image: {e}", file=sys.stderr, flush=True)
         return 1
     try:
-        data = generate_bytes(cfg)
+        data, meta = generate_bytes(cfg)
         write_atomic(process(data, config.screen_size(cfg)), OUT_PATH)
     except Exception as e:  # оба провайдера пали / битая картинка
         print(f"giving up, keeping previous image: {e}", file=sys.stderr, flush=True)
         return 1
+    journal_append(meta["prompt"], meta["provider"], cfg, OUT_PATH)
     print(f"ok: {OUT_PATH} ({len(data)} bytes source)", flush=True)
     # Ошибка истории — только warning: картинка уже на экране, повторная
     # генерация (лишний запрос к API / минута работы sd) не нужна.
