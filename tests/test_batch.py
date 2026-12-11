@@ -78,6 +78,7 @@ class Sandbox:
                    ARTFRAME_IDLE_TICK="0.1", ARTFRAME_CONFIG_RETRY="0.5",
                    ARTFRAME_FAILURE_RETRY="0.5")
         env.pop("ARTFRAME_BREAKER", None)
+        env.pop("ARTFRAME_HOME", None)
         env.update(extra)
         return env
 

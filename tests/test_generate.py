@@ -81,10 +81,12 @@ class TestLockAndArchiveIsolation(unittest.TestCase):
         Image.frombytes("RGB", (64, 64), raw).save(path, "PNG")
 
     def env_for(self, td):
-        return dict(os.environ,
-                    PYTHONPATH=str(Path(__file__).resolve().parent.parent),
-                    ARTFRAME_BASE=td,
-                    ARTFRAME_FAKE_SOURCE=os.path.join(td, "src.png"))
+        env = dict(os.environ,
+                   PYTHONPATH=str(Path(__file__).resolve().parent.parent),
+                   ARTFRAME_BASE=td,
+                   ARTFRAME_FAKE_SOURCE=os.path.join(td, "src.png"))
+        env.pop("ARTFRAME_HOME", None)
+        return env
 
     def test_two_parallel_runs_both_succeed(self):
         with tempfile.TemporaryDirectory() as td:

@@ -43,10 +43,12 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -67,7 +69,12 @@ GEN_W, GEN_H = 960, 640      # просим 3:2, даунскейл x2 на па
 TIMEOUT = 120                # бесплатная очередь flux может держать минуту
 ATTEMPTS = int(os.environ.get("ARTFRAME_ATTEMPTS", "3"))
 BACKOFF = float(os.environ.get("ARTFRAME_BACKOFF", "10"))
-PROVIDERS = ("auto", "pollinations", "local")
+MAX_RESPONSE_BYTES = int(os.environ.get("ARTFRAME_MAX_RESPONSE", str(64 * 1024 * 1024)))
+# Бесплатный лимит Pollinations: 1 картинка / 45 с / IP -> HTTP 402 FREE_LIMIT
+# (или 429). Это НЕ сбой провайдера: ждём Retry-After и повторяем.
+RATE_LIMIT_CODES = (402, 429)
+RETRY_AFTER_CAP = float(os.environ.get("ARTFRAME_RETRY_AFTER_CAP", "120"))
+MAX_RATE_WAITS = int(os.environ.get("ARTFRAME_MAX_RATE_WAITS", "60"))  # потолок ожиданий лимита на одну картинку
 DEFAULT_BATCH = 10           # картинок генерировать вперёд (config images_per_batch)
 MAX_BATCH = 50               # потолок: больше — бессмысленно (конфиг hot-reload'ится)
 CONFIG_RETRY = float(os.environ.get("ARTFRAME_CONFIG_RETRY", "10"))
@@ -184,10 +191,56 @@ def build_url(prompt: str, model: str, w: int = GEN_W, h: int = GEN_H) -> str:
 
 
 def validate(data: bytes, ctype: str) -> bytes:
-    """Pollinations под нагрузкой может отдать HTML/429 вместо картинки — ловим здесь."""
-    if "image" not in ctype.lower() or len(data) < 2048:
+    """Pollinations под нагрузкой может отдать HTML/SVG/429 вместо картинки — ловим здесь."""
+    ct = ctype.lower()
+    if "image" not in ct or "svg" in ct or len(data) < 2048:
         raise RuntimeError(f"non-image response: Content-Type={ctype!r}, {len(data)} bytes")
     return data
+
+
+def read_capped(r) -> bytes:
+    """Читать тело ответа порциями, не больше MAX_RESPONSE_BYTES (защита памяти)."""
+    data = bytearray()
+    while len(data) <= MAX_RESPONSE_BYTES:
+        chunk = r.read(65536)
+        if not chunk:
+            return bytes(data)
+        data += chunk
+    raise RuntimeError(f"response exceeds {MAX_RESPONSE_BYTES} bytes")
+
+
+class RateLimited(Exception):
+    """Бесплатный лимит Pollinations (1 картинка / 45 с / IP): 402 FREE_LIMIT или 429.
+
+    Это НЕ сбой провайдера — ждём retry_after и повторяем, breaker не трогаем.
+    """
+
+    def __init__(self, retry_after: float, detail: str = ""):
+        super().__init__(detail or f"rate limited, retry after {retry_after:.0f}s")
+        self.retry_after = retry_after
+
+
+def retry_after_seconds(err) -> float:
+    """Секунды до повтора: header Retry-After → 'Retry after Ns' в теле → BACKOFF.
+    Результат ограничен RETRY_AFTER_CAP."""
+    raw = None
+    headers = getattr(err, "headers", None)
+    if headers:
+        raw = headers.get("Retry-After")
+    if raw:
+        try:
+            return max(1.0, min(float(raw), RETRY_AFTER_CAP))
+        except (TypeError, ValueError):
+            pass
+    body = ""
+    try:
+        body = err.read(4096).decode("utf-8", "replace")
+    except Exception:
+        pass
+    m = re.search(r"[Rr]etry after (\d+)", body)
+    if m:
+        return max(1.0, min(float(m.group(1)), RETRY_AFTER_CAP))
+    return min(BACKOFF, RETRY_AFTER_CAP)
 
 
 def fetch(prompt: str, model: str, w: int = GEN_W, h: int = GEN_H) -> bytes:
@@ -198,23 +251,60 @@ def fetch(prompt: str, model: str, w: int = GEN_W, h: int = GEN_H) -> bytes:
     req = urllib.request.Request(
         build_url(prompt, model, w, h), headers={"User-Agent": "artframe/1.0"}
     )
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-        return validate(r.read(), r.headers.get("Content-Type", ""))
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return validate(read_capped(r), r.headers.get("Content-Type", ""))
+    except urllib.error.HTTPError as e:
+        if e.code in RATE_LIMIT_CODES:
+            wait = retry_after_seconds(e)
+            raise RateLimited(wait, f"HTTP {e.code}: free limit, retry after {wait:.0f}s") from e
+        raise
 
 
 def try_api(cfg: dict, prompt: str) -> bytes:
-    """ATTEMPTS попыток с BACKOFF; если все пали — raise (это ОДНА неудача breaker'а)."""
+    """ATTEMPTS попыток на сетевые сбои (с BACKOFF) + отдельный ограниченный бюджет
+    ожиданий бесплатного лимита (RateLimited, ждём по Retry-After). Rate-limit НЕ
+    тратит попытку сбоя и не открывает breaker сразу; если бюджет ожиданий исчерпан
+    — raise (для breaker'а это ОДНА неудача, уйдём на local)."""
     last_err: Exception | None = None
     w, h = gen_size(cfg)
-    for attempt in range(1, ATTEMPTS + 1):
+    hard_failures = 0
+    rate_waits = 0
+    while hard_failures < ATTEMPTS:
         try:
             return fetch(prompt, cfg.get("model", ""), w, h)
-        except Exception as e:  # сеть, 429, битый ответ — всё сюда
+        except RateLimited as e:
             last_err = e
-            print(f"api attempt {attempt}/{ATTEMPTS} failed: {e}", flush=True)
-            if attempt < ATTEMPTS:
+            rate_waits += 1
+            if rate_waits > MAX_RATE_WAITS:
+                break  # слишком долго ждём лимит — считаем провайдер недоступным
+            print(f"api rate limited: {e} — ждём {e.retry_after:.0f}s "
+                  f"({rate_waits}/{MAX_RATE_WAITS})", flush=True)
+            time.sleep(e.retry_after)
+        except Exception as e:  # сеть, битый ответ — всё сюда
+            last_err = e
+            hard_failures += 1
+            print(f"api attempt {hard_failures}/{ATTEMPTS} failed: {e}", flush=True)
+            if hard_failures < ATTEMPTS:
                 time.sleep(BACKOFF)
-    raise RuntimeError(f"api unavailable after {ATTEMPTS} attempts: {last_err}")
+    raise RuntimeError(f"api unavailable: {last_err}")
+
+
+def _pollinations_bytes(cfg: dict, prompt: str) -> bytes:
+    return try_api(cfg, prompt)
+
+
+def _local_bytes(cfg: dict, prompt: str) -> bytes:
+    return local_gen.run_local(cfg, prompt, random.randint(1, 10**9))
+
+
+# Реестр провайдеров. НОВЫЙ источник (например, веб-краулер) добавляется так:
+#   def gen(cfg: dict, prompt: str) -> bytes: ...   # вернуть сырые байты картинки
+#   generate.REGISTRY["crawler"] = gen
+# PROVIDERS перечисляет допустимые значения config "provider"; "auto" — вне реестра:
+# pollinations через circuit breaker + немедленный local fallback.
+REGISTRY = {"pollinations": _pollinations_bytes, "local": _local_bytes}
+PROVIDERS = ("auto", *REGISTRY)
 
 
 def generate_bytes(cfg: dict) -> bytes:
@@ -222,10 +312,11 @@ def generate_bytes(cfg: dict) -> bytes:
     provider = cfg.get("provider", "auto")
     prompt = compose_prompt(cfg)
     print(f"prompt: {prompt}", flush=True)
-    if provider == "local":
-        return local_gen.run_local(cfg, prompt, random.randint(1, 10**9))
-    if provider == "pollinations":
-        return try_api(cfg, prompt)
+    if provider != "auto":
+        fn = REGISTRY.get(provider)
+        if fn is None:
+            raise RuntimeError(f"unknown provider: {provider!r} (доступны {PROVIDERS})")
+        return fn(cfg, prompt)
 
     # auto
     open_seconds = float(cfg.get("breaker_open_seconds", breaker.DEFAULT_OPEN_SECONDS))

@@ -32,6 +32,7 @@ def run_briefly(cfg: dict, seconds: float, stub_body: str) -> str:
             ARTFRAME_RETRY="1",
             ARTFRAME_MIN_INTERVAL="0.01",
         )
+        env.pop("ARTFRAME_HOME", None)
         proc = subprocess.Popen(
             SCHED_CMD,
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,

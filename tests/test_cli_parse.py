@@ -50,6 +50,7 @@ class TestSetValidation(unittest.TestCase):
         with open(self.cfg_path, "w") as f:
             json.dump({"interval_minutes": 10, "prompt": "p", "model": "",
                        "history_count": 10, "history_max_mb": 512}, f)
+        os.environ.pop("ARTFRAME_HOME", None)
         os.environ["ARTFRAME_BASE"] = self._td.name
         importlib.reload(cli)  # BASE читается при импорте
 

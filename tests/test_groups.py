@@ -104,6 +104,7 @@ class TestGroupsEndToEnd(unittest.TestCase):
         env = dict(os.environ, PYTHONPATH=str(ROOT), ARTFRAME_BASE=self.td,
                    ARTFRAME_FAKE_SOURCE=os.path.join(self.td, "fake.png"))
         env.pop("ARTFRAME_BREAKER", None)
+        env.pop("ARTFRAME_HOME", None)
         return subprocess.run([*GEN_CMD], env=env,
                               capture_output=True, text=True, timeout=60)
 
@@ -130,6 +131,7 @@ class TestGroupsCli(unittest.TestCase):
             json.dump({"interval_minutes": 10, "prompt": "base", "model": "",
                        "history_count": 10, "history_max_mb": 512,
                        "provider": "auto", "prompts": []}, f)
+        os.environ.pop("ARTFRAME_HOME", None)
         os.environ["ARTFRAME_BASE"] = self._td.name
         importlib.reload(cli)
         self.addCleanup(self._td.cleanup)

@@ -514,7 +514,7 @@ def main(argv=None) -> int:
     sp.add_argument("--keep", type=int, default=None, help="сколько картинок хранить (0=выкл)")
     sp.add_argument("--keep-mb", type=float, default=None,
                     help="суммарный лимит истории, МБ (0=выкл)")
-    sp.add_argument("--provider", choices=["auto", "pollinations", "local"], default=None,
+    sp.add_argument("--provider", choices=list(generate.PROVIDERS), default=None,
                     help="auto: API через breaker + локальный fallback; "
                          "pollinations/local: форс без fallback")
     sp.add_argument("--add-style", default=None,

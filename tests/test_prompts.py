@@ -70,6 +70,7 @@ class TestLoadCfgValidation(unittest.TestCase):
                    ARTFRAME_FAKE_SOURCE=os.path.join(self.td, "fake.png"),
                    ARTFRAME_PROVIDER="")
         env.pop("ARTFRAME_BREAKER", None)
+        env.pop("ARTFRAME_HOME", None)
         return subprocess.run([*GEN_CMD], env=env,
                               capture_output=True, text=True, timeout=60)
 
@@ -93,6 +94,7 @@ class TestPromptsCli(unittest.TestCase):
         with open(self.cfg_path, "w") as f:
             json.dump({"interval_minutes": 10, "prompt": "base", "model": "",
                        "history_count": 10, "history_max_mb": 512}, f)
+        os.environ.pop("ARTFRAME_HOME", None)
         os.environ["ARTFRAME_BASE"] = self._td.name
         importlib.reload(cli)
         self.addCleanup(self._td.cleanup)

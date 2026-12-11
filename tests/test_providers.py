@@ -44,6 +44,7 @@ class ProviderTestBase(unittest.TestCase):
             ARTFRAME_ATTEMPTS="2",
             ARTFRAME_BACKOFF="0",
         )
+        e.pop("ARTFRAME_HOME", None)
         e.pop("ARTFRAME_FAKE_SOURCE", None)
         e.pop("ARTFRAME_FAKE_LOCAL_SOURCE", None)
         if api:
