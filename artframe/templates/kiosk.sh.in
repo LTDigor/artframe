@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Сгенерирован `artframe service install` — не править руками.
+exec "{{PYTHON}}" -m artframe.app

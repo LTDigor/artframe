@@ -1,0 +1,26 @@
+[Unit]
+Description=Artframe kiosk ({{MONITOR}})
+After=systemd-user-sessions.service network-online.target
+Wants=network-online.target
+
+[Service]
+User={{USER}}
+PAMName=login
+TTYPath=/dev/tty{{TTY}}
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_RUNTIME_DIR=/run/user/{{UID}}
+Environment=ARTFRAME_HOME={{HOME_DIR}}
+ExecStartPre=+/usr/bin/chvt {{TTY}}
+ExecStopPost=+/usr/bin/chvt 1
+ExecStart={{HOME_DIR}}/run.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=graphical.target

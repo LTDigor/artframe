@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Сгенерирован `artframe service install` — не править руками.
+# Ждём подключения монитора {{MONITOR}}, затем стартуем kiosk (weston).
+# Монитор отключат -> weston выйдет -> systemd рестартует нас -> снова ждём.
+set -u
+HOME_DIR="{{HOME_DIR}}"
+MONITOR="{{MONITOR}}"
+LOG="${HOME_DIR}/weston.log"
+while :; do
+    for status in /sys/class/drm/card*-"${MONITOR}"/status; do
+        if [ "$(cat "$status" 2>/dev/null)" = "connected" ]; then
+            echo "[run] $(date +%T) ${MONITOR} connected, starting weston" >> "$LOG"
+            exec weston --config="${HOME_DIR}/weston.ini" >> "$LOG" 2>&1
+        fi
+    done
+    echo "[run] $(date +%T) ${MONITOR} not connected, retry in 30s..." >> "$LOG"
+    sleep 30
+done

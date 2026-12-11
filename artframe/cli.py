@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -460,6 +461,69 @@ def cmd_prompts(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_service(a: argparse.Namespace) -> int:
+    from artframe import service  # лениво: только Linux/systemd
+    return service.install(a.tty) if a.action == "install" else service.remove()
+
+
+def cmd_doctor(_a: argparse.Namespace) -> int:
+    """Диагностика установки: python, зависимости, home, конфиг, мониторы, sd-cli."""
+    ok = True
+
+    def check(label: str, good: bool, detail: str = "") -> None:
+        nonlocal ok
+        if not good:
+            ok = False
+        print(f"{'✓' if good else '✗'} {label}" + (f": {detail}" if detail else ""))
+
+    v = sys.version_info
+    check(f"python {sys.version.split()[0]}", v >= (3, 10),
+          "" if v >= (3, 10) else "нужен >=3.10")
+    try:
+        import PIL
+        check("Pillow", True, PIL.__version__)
+    except ImportError:
+        check("Pillow", False, "не установлен")
+    try:
+        import sdl2
+        sdl_ok = sdl2.SDL_Init(sdl2.SDL_INIT_VIDEO) == 0
+        sdl2.SDL_Quit()
+        check("SDL2", sdl_ok, "" if sdl_ok else "SDL_Init VIDEO не удался")
+    except Exception as e:
+        check("SDL2", False, str(e))
+    home = config.ensure()
+    check("home", os.path.isdir(home), home)
+    check("config.json", os.path.exists(config.config_path()), config.config_path())
+    try:
+        cfg = config.load()
+    except Exception as e:
+        check("config читаем", False, str(e))
+        return 1
+    ms = monitors.list_monitors()
+    check("мониторы", bool(ms),
+          ", ".join(str(m.get("name")) for m in ms) or "нет подключённых")
+    check("monitor выбран", bool(cfg.get("monitor")),
+          str(cfg.get("monitor")) if cfg.get("monitor")
+          else "artframe set --monitor <имя>")
+    provider = cfg.get("provider", "auto")
+    if provider in ("local", "auto"):
+        sd = cfg.get("local_sd_bin") or shutil.which("sd-cli")
+        hint = "" if provider == "local" else " (нужен только для fallback в auto)"
+        if provider == "auto" and not sd:
+            print(f"⚠ sd-cli: не задан{hint}")
+        else:
+            check("sd-cli", bool(sd) and os.path.exists(str(sd)),
+                  str(sd or "не задан: artframe set --sd-bin PATH") + hint)
+        if provider == "local":
+            try:
+                d = local_gen.resolve_model_dir(cfg)
+                check("веса модели", os.path.isdir(d),
+                      f"{local_gen.local_model_name(cfg)} -> {d}")
+            except RuntimeError as e:
+                check("веса модели", False, str(e))
+    return 0 if ok else 1
+
+
 def cmd_status(_a: argparse.Namespace) -> int:
     cfg = load_cfg()
     home = config.home()
@@ -619,6 +683,14 @@ def main(argv=None) -> int:
     sp = sub.add_parser("prompts", help="журнал промптов последних генераций")
     sp.add_argument("-n", type=int, default=30, help="сколько последних записей показать")
     sp.set_defaults(fn=cmd_prompts)
+
+    sp = sub.add_parser("service", help="установка/снятие kiosk-сервиса (Linux)")
+    sp.add_argument("action", choices=["install", "remove"])
+    sp.add_argument("--tty", default="8", help="номер VT для киоска (дефолт 8)")
+    sp.set_defaults(fn=cmd_service)
+
+    sp = sub.add_parser("doctor", help="диагностика установки")
+    sp.set_defaults(fn=cmd_doctor)
 
     sp = sub.add_parser("status", help="конфиг и состояние")
     sp.set_defaults(fn=cmd_status)
