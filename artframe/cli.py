@@ -738,7 +738,12 @@ def main(argv=None) -> int:
 
     a = p.parse_args(argv)
     config.ensure()  # home и config.json из example — до любой команды
-    return a.fn(a)
+    try:
+        return a.fn(a)
+    except BrokenPipeError:  # `artframe status | head` — потребитель закрыл pipe
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        return 0
 
 
 if __name__ == "__main__":
