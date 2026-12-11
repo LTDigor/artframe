@@ -125,3 +125,23 @@ class TestLockAndArchiveIsolation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSizesAndUrl(unittest.TestCase):
+    def test_process_custom_size(self):
+        out = generate.process(png_bytes((940, 627)), (1920, 1080))
+        self.assertEqual(Image.open(io.BytesIO(out)).size, (1920, 1080))
+
+    def test_process_default_size(self):
+        out = generate.process(png_bytes((940, 627)))
+        self.assertEqual(Image.open(io.BytesIO(out)).size, (480, 320))
+
+    def test_gen_size_defaults(self):
+        self.assertEqual(generate.gen_size({}), (960, 640))
+        self.assertEqual(generate.gen_size({"gen_w": 1024, "gen_h": 1024}), (1024, 1024))
+        self.assertEqual(generate.gen_size({"gen_w": "x", "gen_h": None}), (960, 640))
+        self.assertEqual(generate.gen_size({"gen_w": 10, "gen_h": 10}), (960, 640))
+
+    def test_build_url_escapes_slash_and_question(self):
+        url = generate.build_url("a/b?c d", "")
+        self.assertIn("a%2Fb%3Fc%20d", url)

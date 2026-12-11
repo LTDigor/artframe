@@ -2,6 +2,7 @@ current.jpg
 .current_*.jpg
 generate.lock
 generate.stream.lock
+scheduler.lock
 history/
 pending/
 __pycache__/

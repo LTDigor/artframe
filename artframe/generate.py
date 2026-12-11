@@ -163,11 +163,20 @@ def compose_prompt(cfg: dict, rng: random.Random | None = None) -> str:
     return base + ", " + ", ".join(picks)
 
 
-def build_url(prompt: str, model: str) -> str:
+def gen_size(cfg: dict) -> tuple:
+    """Размер ЗАПРОСА к генератору: gen_w/gen_h из конфига либо дефолт 960x640 (3:2)."""
+    try:
+        w, h = int(cfg.get("gen_w") or GEN_W), int(cfg.get("gen_h") or GEN_H)
+    except (TypeError, ValueError):
+        w, h = GEN_W, GEN_H
+    return (w, h) if w >= 64 and h >= 64 else (GEN_W, GEN_H)
+
+
+def build_url(prompt: str, model: str, w: int = GEN_W, h: int = GEN_H) -> str:
     seed = random.randint(1, 10**9)
     url = (
-        API.format(prompt=urllib.parse.quote(prompt))
-        + f"?width={GEN_W}&height={GEN_H}&nologo=true&seed={seed}"
+        API.format(prompt=urllib.parse.quote(prompt, safe=""))
+        + f"?width={w}&height={h}&nologo=true&seed={seed}"
     )
     if model:
         url += f"&model={urllib.parse.quote(model)}"
@@ -181,13 +190,13 @@ def validate(data: bytes, ctype: str) -> bytes:
     return data
 
 
-def fetch(prompt: str, model: str) -> bytes:
+def fetch(prompt: str, model: str, w: int = GEN_W, h: int = GEN_H) -> bytes:
     fake = os.environ.get("ARTFRAME_FAKE_SOURCE")
     if fake:  # тестовый режим: локальный файл вместо сети
         with open(fake, "rb") as f:
             return validate(f.read(), "image/png")
     req = urllib.request.Request(
-        build_url(prompt, model), headers={"User-Agent": "artframe/1.0"}
+        build_url(prompt, model, w, h), headers={"User-Agent": "artframe/1.0"}
     )
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
         return validate(r.read(), r.headers.get("Content-Type", ""))
@@ -196,9 +205,10 @@ def fetch(prompt: str, model: str) -> bytes:
 def try_api(cfg: dict, prompt: str) -> bytes:
     """ATTEMPTS попыток с BACKOFF; если все пали — raise (это ОДНА неудача breaker'а)."""
     last_err: Exception | None = None
+    w, h = gen_size(cfg)
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            return fetch(prompt, cfg.get("model", ""))
+            return fetch(prompt, cfg.get("model", ""), w, h)
         except Exception as e:  # сеть, 429, битый ответ — всё сюда
             last_err = e
             print(f"api attempt {attempt}/{ATTEMPTS} failed: {e}", flush=True)
@@ -238,9 +248,10 @@ def generate_bytes(cfg: dict) -> bytes:
     return local_gen.run_local(cfg, prompt, random.randint(1, 10**9))
 
 
-def process(data: bytes) -> bytes:
-    """Любая картинка -> JPEG ровно 480x320."""
-    img = cover(Image.open(io.BytesIO(data)).convert("RGB"))
+def process(data: bytes, size: tuple | None = None) -> bytes:
+    """Любая картинка -> JPEG ровно size (дефолт 480x320)."""
+    w, h = size or config.screen_size({})
+    img = cover(Image.open(io.BytesIO(data)).convert("RGB"), w, h)
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=92)
     return buf.getvalue()
@@ -407,7 +418,7 @@ def run_stream(max_images: int = 0) -> int:
         t0 = time.time()
         try:
             data = generate_bytes(cfg)
-            path = write_pending(process(data))
+            path = write_pending(process(data, config.screen_size(cfg)))
         except Exception as e:
             last_err = f"image: {e}"
             print(f"stream: image failed, retry in {FAILURE_RETRY:.0f}s: {e}",
@@ -449,7 +460,7 @@ def run_locked() -> int:
         return 1
     try:
         data = generate_bytes(cfg)
-        write_atomic(process(data), OUT_PATH)
+        write_atomic(process(data, config.screen_size(cfg)), OUT_PATH)
     except Exception as e:  # оба провайдера пали / битая картинка
         print(f"giving up, keeping previous image: {e}", file=sys.stderr, flush=True)
         return 1

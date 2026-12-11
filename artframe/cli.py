@@ -30,7 +30,7 @@ import subprocess
 import sys
 import time
 
-from artframe import __version__, breaker, config, generate, local_gen
+from artframe import __version__, breaker, config, generate, local_gen, monitors
 
 UNIT = "artframe.service"
 MIN_EVERY = "30s"  # защита от rate limit Pollinations
@@ -108,6 +108,14 @@ def fmt_minutes(m: float) -> str:
     return f"{m / 60:g}h"
 
 
+def parse_resolution(s: str) -> tuple:
+    """'1920x1080' -> (1920, 1080)."""
+    m = re.fullmatch(r"(\d{2,5})\s*[xX×]\s*(\d{2,5})", str(s).strip())
+    if not m:
+        raise argparse.ArgumentTypeError("формат разрешения: 1920x1080")
+    return int(m.group(1)), int(m.group(2))
+
+
 def load_cfg() -> dict:
     return config.load()
 
@@ -146,11 +154,13 @@ def cmd_set(a: argparse.Namespace) -> int:
                  a.add_style is not None, a.clear_styles, a.styles_n is not None,
                  a.groups is not None, a.clear_groups, a.batch is not None,
                  a.local_mode is not None, a.sd_bin is not None,
-                 a.model_dir is not None]
+                 a.model_dir is not None, a.monitor is not None,
+                 a.resolution is not None]
     if not any(requested):
         print("нечего менять: укажите --every/--prompt/--model/--keep/--keep-mb/"
               "--provider/--add-style/--clear-styles/--styles-per-image/--groups/"
-              "--clear-groups/--batch/--local-mode/--sd-bin/--model-dir",
+              "--clear-groups/--batch/--local-mode/--sd-bin/--model-dir/"
+              "--monitor/--resolution",
               file=sys.stderr)
         return 2
     changed = []
@@ -206,6 +216,22 @@ def cmd_set(a: argparse.Namespace) -> int:
             dirs[name] = os.path.expanduser(a.model_dir)
             cfg["local_model_dirs"] = dirs
             changed.append(f"model_dir[{name}]={dirs[name]}")
+        if a.monitor is not None:
+            cfg["monitor"] = a.monitor
+            m = monitors.find(a.monitor)
+            if m and m.get("width"):
+                cfg["screen_w"], cfg["screen_h"] = m["width"], m["height"]
+                changed.append(f"monitor={a.monitor} ({m['width']}x{m['height']})")
+            elif m:
+                changed.append(f"monitor={a.monitor} (разрешение не определено — "
+                               "задайте --resolution WxH)")
+            else:
+                changed.append(f"monitor={a.monitor} (НЕ подключён сейчас — принято "
+                               "для будущего подключения; разрешение задайте "
+                               "--resolution WxH)")
+        if a.resolution is not None:
+            cfg["screen_w"], cfg["screen_h"] = a.resolution
+            changed.append(f"resolution={a.resolution[0]}x{a.resolution[1]}")
 
     config.update(mutate)
     print(f"конфиг обновлён: {', '.join(changed)}")
@@ -385,12 +411,34 @@ def cmd_now(_a: argparse.Namespace) -> int:
     return subprocess.call(config.gen_command())
 
 
+def cmd_monitors(_a: argparse.Namespace) -> int:
+    ms = monitors.list_monitors()
+    if not ms:
+        print("подключённых мониторов не найдено")
+        return 1
+    for i, m in enumerate(ms):
+        res = f"{m['width']}x{m['height']}" if m.get("width") else "разрешение неизвестно"
+        ident = m.get("connector") or f"display-{m.get('index')}"
+        print(f"  {ident}  {m['name']}  {res}")
+    print('выбор: artframe set --monitor "<имя или идентификатор>"')
+    return 0
+
+
+def cmd_run(_a: argparse.Namespace) -> int:
+    from artframe import app  # лениво: SDL2 нужен только viewer'у
+    config.ensure()
+    return app.main()
+
+
 def cmd_status(_a: argparse.Namespace) -> int:
     cfg = load_cfg()
     home = config.home()
     img = os.path.join(home, "current.jpg")
     hist = os.path.join(home, "history")
     print(f"home:      {home}")
+    w, h = config.screen_size(cfg)
+    mon = cfg.get("monitor")
+    print(f"monitor:   {mon or '(не выбран)'}  вывод {w}x{h}")
     print(f"interval:  {fmt_minutes(cfg['interval_minutes'])}")
     _print_base(cfg)
     print(f"model:     {cfg.get('model') or '(default)'}")
@@ -495,6 +543,11 @@ def main(argv=None) -> int:
                     help="путь к бинарнику sd-cli (stable-diffusion.cpp)")
     sp.add_argument("--model-dir", default=None, dest="model_dir",
                     help="каталог весов локальной модели (gguf/safetensors + vae)")
+    sp.add_argument("--monitor", default=None,
+                    help='идентификатор монитора из `artframe monitors` (например "DP-2"); '
+                         "разрешение вывода подставится из EDID/SDL, если монитор подключён")
+    sp.add_argument("--resolution", type=parse_resolution, default=None, metavar="WxH",
+                    help="размер вывода вручную, например 480x320 (перебивает автоопределение)")
     sp.set_defaults(fn=cmd_set)
 
     sp = sub.add_parser("add-prompt", help="добавить тему в ротацию")
@@ -522,6 +575,12 @@ def main(argv=None) -> int:
 
     sp = sub.add_parser("now", help="сгенерировать немедленно")
     sp.set_defaults(fn=cmd_now)
+
+    sp = sub.add_parser("monitors", help="список подключённых мониторов")
+    sp.set_defaults(fn=cmd_monitors)
+
+    sp = sub.add_parser("run", help="полноэкранное окно на выбранном мониторе (вручную)")
+    sp.set_defaults(fn=cmd_run)
 
     sp = sub.add_parser("status", help="конфиг и состояние")
     sp.set_defaults(fn=cmd_status)

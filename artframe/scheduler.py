@@ -17,6 +17,7 @@
 - app.py держит нас сабпроцессом — крах генерации не роняет картинку на экране;
   при выходе terminate доходит до генератора, а тот гасит резидентный sd-server.
 """
+import fcntl
 import json
 import os
 import select
@@ -194,10 +195,30 @@ def describe(cfg: dict) -> str:
             f"local_mode={cfg.get('local_mode', 'server')}")
 
 
+_lock_fd = None  # живёт до конца процесса: иначе flock снимется сборкой мусора
+
+
+def acquire_singleton_lock() -> bool:
+    """Один scheduler на ARTFRAME_HOME: два `artframe run` не должны драться."""
+    global _lock_fd
+    fd = open(os.path.join(BASE, "scheduler.lock"), "w")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fd.close()
+        return False
+    _lock_fd = fd
+    return True
+
+
 def main() -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
     config.ensure()
+    if not acquire_singleton_lock():
+        print("[scheduler] другой scheduler уже работает для этого ARTFRAME_HOME — выхожу",
+              flush=True)
+        return 0
     try:
         cfg = load_cfg()
     except Exception as e:
