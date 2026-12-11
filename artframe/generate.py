@@ -52,9 +52,8 @@ import urllib.request
 
 from PIL import Image
 
-import breaker
-import local_gen
-from pipeline import cover
+from artframe import breaker, local_gen
+from artframe.pipeline import cover
 
 BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 CFG_PATH = os.path.join(BASE, "config.json")

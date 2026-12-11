@@ -13,10 +13,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import cli  # noqa: E402
-import generate  # noqa: E402
+from artframe import cli  # noqa: E402
+from artframe import generate  # noqa: E402
 
-GEN = str(ROOT / "generate.py")
+GEN_CMD = [sys.executable, "-m", "artframe.generate"]
 
 
 class TestPickBasePrompt(unittest.TestCase):
@@ -66,11 +66,11 @@ class TestLoadCfgValidation(unittest.TestCase):
     def run_gen(self, cfg):
         with open(os.path.join(self.td, "config.json"), "w") as f:
             json.dump(cfg, f)
-        env = dict(os.environ, ARTFRAME_BASE=self.td,
+        env = dict(os.environ, PYTHONPATH=str(ROOT), ARTFRAME_BASE=self.td,
                    ARTFRAME_FAKE_SOURCE=os.path.join(self.td, "fake.png"),
                    ARTFRAME_PROVIDER="")
         env.pop("ARTFRAME_BREAKER", None)
-        return subprocess.run([sys.executable, GEN], env=env,
+        return subprocess.run([*GEN_CMD], env=env,
                               capture_output=True, text=True, timeout=60)
 
     def test_prompts_only_without_prompt_ok(self):

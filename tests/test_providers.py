@@ -9,7 +9,8 @@ from pathlib import Path
 
 from PIL import Image
 
-GEN = str(Path(__file__).resolve().parent.parent / "generate.py")
+ROOT = Path(__file__).resolve().parent.parent
+GEN_CMD = [sys.executable, "-m", "artframe.generate"]
 DEAD_API = "http://127.0.0.1:9"  # discard port: мгновенный ConnectionRefused
 
 
@@ -37,6 +38,7 @@ class ProviderTestBase(unittest.TestCase):
     def env(self, api=True, local=True, api_base=None):
         e = dict(
             os.environ,
+            PYTHONPATH=str(ROOT),
             ARTFRAME_BASE=self.td,
             ARTFRAME_BREAKER=os.path.join(self.td, "breaker.json"),
             ARTFRAME_ATTEMPTS="2",
@@ -53,7 +55,7 @@ class ProviderTestBase(unittest.TestCase):
         return e
 
     def run_gen(self, env):
-        return subprocess.run([sys.executable, GEN], env=env,
+        return subprocess.run(GEN_CMD, env=env,
                               capture_output=True, text=True, timeout=120)
 
     def read_breaker(self):

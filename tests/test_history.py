@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from generate import prune_history  # noqa: E402
+from artframe.generate import prune_history  # noqa: E402
 
 
 def make_file(d, name, size, mtime):

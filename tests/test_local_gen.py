@@ -15,7 +15,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import local_gen  # noqa: E402
+from artframe import local_gen  # noqa: E402
 
 
 class TestBuildCommand(unittest.TestCase):

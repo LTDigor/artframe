@@ -30,9 +30,7 @@ import subprocess
 import sys
 import time
 
-import breaker
-import generate
-import local_gen
+from artframe import breaker, config, generate, local_gen
 
 BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 CFG = os.path.join(BASE, "config.json")
@@ -343,7 +341,7 @@ def print_batch(cfg: dict) -> None:
 
 
 def cmd_now(_a: argparse.Namespace) -> int:
-    return subprocess.call([sys.executable, os.path.join(BASE, "generate.py")])
+    return subprocess.call(config.gen_command())
 
 
 def cmd_status(_a: argparse.Namespace) -> int:

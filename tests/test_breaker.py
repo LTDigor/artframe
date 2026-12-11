@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import breaker  # noqa: E402
+from artframe import breaker  # noqa: E402
 
 
 class TestStateMachine(unittest.TestCase):

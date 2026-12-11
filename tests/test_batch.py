@@ -10,10 +10,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import generate  # noqa: E402
+from artframe import generate  # noqa: E402
 
-GEN = str(ROOT / "generate.py")
-SCHEDULER = str(ROOT / "scheduler.py")
+GEN_CMD = [sys.executable, "-m", "artframe.generate"]
+SCHED_CMD = [sys.executable, "-m", "artframe.scheduler"]
 
 # Стуб generate.py --stream: кладёт картинки в pending/ и печатает протокол.
 # Живёт по тому же контракту, что настоящий поток, но без PIL и без диффузии.
@@ -71,7 +71,7 @@ class Sandbox:
             json.dump(cfg, f)
 
     def env(self, **extra) -> dict:
-        env = dict(os.environ, ARTFRAME_BASE=self.td,
+        env = dict(os.environ, PYTHONPATH=str(ROOT), ARTFRAME_BASE=self.td,
                    ARTFRAME_FAKE_SOURCE=os.path.join(self.td, "fake.png"),
                    ARTFRAME_PENDING=os.path.join(self.td, "pending"),
                    ARTFRAME_STATS=os.path.join(self.td, "stats.json"),
@@ -120,7 +120,7 @@ class TestCfgValidation(unittest.TestCase):
     def run_gen(self, cfg, args=(), timeout=60):
         sb = Sandbox(cfg)
         self.addCleanup(sb.close)
-        r = subprocess.run([sys.executable, GEN, *args], env=sb.env(),
+        r = subprocess.run([*GEN_CMD, *args], env=sb.env(),
                            capture_output=True, text=True, timeout=timeout)
         return r, sb
 
@@ -178,7 +178,7 @@ class TestStream(unittest.TestCase):
     def test_batch_of_three(self):
         sb = Sandbox({"images_per_batch": 3})
         self.addCleanup(sb.close)
-        r = subprocess.run([sys.executable, GEN, "--stream", "--max", "3"],
+        r = subprocess.run([*GEN_CMD, "--stream", "--max", "3"],
                            env=sb.env(), capture_output=True, text=True, timeout=90)
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = [l for l in r.stdout.splitlines() if l.startswith("#IMAGE\t")]
@@ -193,7 +193,7 @@ class TestStream(unittest.TestCase):
     def test_stats_written(self):
         sb = Sandbox({"images_per_batch": 2})
         self.addCleanup(sb.close)
-        subprocess.run([sys.executable, GEN, "--stream", "--max", "2"],
+        subprocess.run([*GEN_CMD, "--stream", "--max", "2"],
                        env=sb.env(), capture_output=True, text=True, timeout=90)
         st = sb.stats()
         self.assertEqual(st["images"], 2)
@@ -207,7 +207,7 @@ class TestStream(unittest.TestCase):
         sb = Sandbox({"images_per_batch": 1})
         self.addCleanup(sb.close)
         generate.write_pending(b"existing", os.path.join(sb.td, "pending"))
-        first = subprocess.Popen([sys.executable, GEN, "--stream", "--max", "1"],
+        first = subprocess.Popen([*GEN_CMD, "--stream", "--max", "1"],
                                  env=sb.env(), stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: first.poll() is None and first.kill())
@@ -224,12 +224,12 @@ class TestStream(unittest.TestCase):
         sb = Sandbox({"images_per_batch": 5})
         self.addCleanup(sb.close)
         generate.write_pending(b"fill", os.path.join(sb.td, "pending"))
-        holder = subprocess.Popen([sys.executable, GEN, "--stream"], env=sb.env(),
+        holder = subprocess.Popen([*GEN_CMD, "--stream"], env=sb.env(),
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: holder.poll() is None and holder.kill())
         time.sleep(1.0)  # holder успевает занять lock и уйти в idle
         self.assertIsNone(holder.poll())
-        r = subprocess.run([sys.executable, GEN, "--stream", "--max", "1"],
+        r = subprocess.run([*GEN_CMD, "--stream", "--max", "1"],
                            env=sb.env(), capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 1)
         self.assertIn("уже работает", r.stderr)
@@ -238,16 +238,17 @@ class TestStream(unittest.TestCase):
 class TestSchedulerProtocol(unittest.TestCase):
     def sandbox(self, cfg: dict, stub_limit: str = "5"):
         sb = Sandbox(cfg)
-        with open(os.path.join(sb.td, "generate.py"), "w") as f:
+        stub = os.path.join(sb.td, "stub_gen.py")
+        with open(stub, "w") as f:
             f.write(STREAM_STUB)
         env = sb.env(STUB_LIMIT=stub_limit, ARTFRAME_TICK="0.2", ARTFRAME_RETRY="1",
-                     ARTFRAME_MIN_INTERVAL="0.02")
+                     ARTFRAME_MIN_INTERVAL="0.02", ARTFRAME_GEN_SCRIPT=stub)
         return sb, env
 
     def run_sched(self, sb, env, seconds: float, pidfile: bool = False):
         if pidfile:
             env = dict(env, STUB_PIDFILE="1")
-        proc = subprocess.Popen([sys.executable, SCHEDULER], env=env,
+        proc = subprocess.Popen(SCHED_CMD, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True)
         time.sleep(seconds)
@@ -289,7 +290,7 @@ class TestSchedulerProtocol(unittest.TestCase):
         sb, env = self.sandbox({"interval_minutes": 30, "images_per_batch": 5,
                                 "prompt": "старая тема"}, stub_limit="50")
         self.addCleanup(sb.close)
-        proc = subprocess.Popen([sys.executable, SCHEDULER], env=env,
+        proc = subprocess.Popen(SCHED_CMD, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True)
         try:
@@ -309,7 +310,7 @@ class TestSchedulerProtocol(unittest.TestCase):
         sb, env = self.sandbox({"interval_minutes": 30, "images_per_batch": 5},
                                stub_limit="500")
         self.addCleanup(sb.close)
-        proc = subprocess.Popen([sys.executable, SCHEDULER], env=env,
+        proc = subprocess.Popen(SCHED_CMD, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True)
         try:
@@ -346,7 +347,7 @@ class TestSchedulerProtocol(unittest.TestCase):
                                stub_limit="1000")
         env = dict(env, STUB_PIDFILE="1")
         self.addCleanup(sb.close)
-        proc = subprocess.Popen([sys.executable, SCHEDULER], env=env,
+        proc = subprocess.Popen(SCHED_CMD, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True)
         t_end = time.time() + 10

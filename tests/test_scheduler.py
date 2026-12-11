@@ -7,9 +7,10 @@ import time
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-SCHEDULER = str(Path(__file__).resolve().parent.parent / "scheduler.py")
+SCHED_CMD = [sys.executable, "-m", "artframe.scheduler"]
 STUB_OK = "print('stub generated', flush=True)\n"
 STUB_FAIL = "import sys; print('stub fail', flush=True); sys.exit(1)\n"
 
@@ -19,17 +20,20 @@ def run_briefly(cfg: dict, seconds: float, stub_body: str) -> str:
     with tempfile.TemporaryDirectory() as td:
         with open(os.path.join(td, "config.json"), "w") as f:
             json.dump(cfg, f)
-        with open(os.path.join(td, "generate.py"), "w") as f:
+        stub = os.path.join(td, "stub_gen.py")
+        with open(stub, "w") as f:
             f.write(stub_body)
         env = dict(
             os.environ,
+            PYTHONPATH=str(ROOT),
+            ARTFRAME_GEN_SCRIPT=stub,
             ARTFRAME_BASE=td,
             ARTFRAME_TICK="0.2",
             ARTFRAME_RETRY="1",
             ARTFRAME_MIN_INTERVAL="0.01",
         )
         proc = subprocess.Popen(
-            [sys.executable, SCHEDULER],
+            SCHED_CMD,
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         time.sleep(seconds)
@@ -45,7 +49,7 @@ class TestScheduler(unittest.TestCase):
 
     def test_clamp_interval_direct(self):
         # в тестовом процессе ARTFRAME_MIN_INTERVAL не задан -> порог по умолчанию 0.5 мин
-        from scheduler import clamp_interval
+        from artframe.scheduler import clamp_interval
 
         self.assertEqual(clamp_interval(0.01), 0.5)
         self.assertEqual(clamp_interval(30), 30.0)
@@ -65,17 +69,20 @@ class TestScheduler(unittest.TestCase):
             cfg_path = os.path.join(td, "config.json")
             with open(cfg_path, "w") as f:
                 json.dump({"interval_minutes": 60, "prompt": "old"}, f)
-            with open(os.path.join(td, "generate.py"), "w") as f:
+            stub = os.path.join(td, "stub_gen.py")
+            with open(stub, "w") as f:
                 f.write(STUB_OK)
             env = dict(
                 os.environ,
+                PYTHONPATH=str(ROOT),
+                ARTFRAME_GEN_SCRIPT=stub,
                 ARTFRAME_BASE=td,
                 ARTFRAME_TICK="0.2",
                 ARTFRAME_RETRY="1",
                 ARTFRAME_MIN_INTERVAL="0.01",
             )
             proc = subprocess.Popen(
-                [sys.executable, SCHEDULER],
+                SCHED_CMD,
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
             try:

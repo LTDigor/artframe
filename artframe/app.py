@@ -14,6 +14,7 @@ SDL_PIXELFORMAT_ABGR8888 == байты R,G,B,A в памяти на little-endia
 """
 import ctypes
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -23,35 +24,62 @@ import sdl2
 import sdl2.ext
 from PIL import Image, ImageDraw
 
+from artframe import config
+
 BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 IMG = os.path.join(BASE, "current.jpg")
-SCHEDULER = os.path.join(BASE, "scheduler.py")
 W, H = 480, 320
 POLL_MS = 1500
 
 
 sched_procs: list = []
+_stop = threading.Event()
+_sched_thread: threading.Thread | None = None
 
 
 def run_scheduler() -> None:
-    """Фоновый поток: scheduler.py должен жить вечно; перезапуск при неожиданном выходе."""
-    while True:
-        proc = subprocess.Popen([sys.executable, SCHEDULER])
+    """Фоновый поток: scheduler должен жить вечно; после stop НЕ перезапускается.
+
+    start_new_session: scheduler — голова своей группы процессов; stop_scheduler
+    бьёт по всей группе (на Mac нет systemd cgroup, добиваем сами).
+    """
+    while not _stop.is_set():
+        proc = subprocess.Popen(config.sched_command(), start_new_session=True)
         sched_procs.append(proc)
         proc.wait()
-        time.sleep(5)
+        sched_procs[:] = [p for p in sched_procs if p.poll() is None]
+        if _stop.wait(5):   # True = stop выставлен — выходим без перезапуска
+            return
 
 
 def stop_scheduler() -> None:
-    """Явное завершение scheduler при выходе viewer (systemd cgroup добьёт остальных)."""
+    """Stop-флаг → SIGTERM группе → ограниченное ожидание → SIGKILL → join потока.
+
+    Сам scheduler по SIGTERM корректно гасит свой генератор (и sd-сервер) —
+    это его finally-блок; SIGKILL — только крайний случай после таймаута.
+    """
+    _stop.set()
     for p in sched_procs:
         if p.poll() is None:
-            p.terminate()
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except OSError:
+                p.terminate()
     for p in sched_procs:
         try:
-            p.wait(timeout=5)
+            p.wait(timeout=20)
         except Exception:
-            p.kill()
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except OSError:
+                p.kill()
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+    sched_procs.clear()
+    if _sched_thread is not None:
+        _sched_thread.join(timeout=10)
 
 
 def placeholder() -> Image.Image:
@@ -86,6 +114,7 @@ def draw(window, win_surf, frame: Image.Image, keepalive: list) -> None:
 
 
 def main() -> int:
+    global _sched_thread
     sdl2.ext.init()
     window = sdl2.ext.Window(
         "artframe",
@@ -97,7 +126,8 @@ def main() -> int:
     if not win_surf:
         print(f"SDL_GetWindowSurface failed: {sdl2.SDL_GetError()}", file=sys.stderr)
         return 1
-    threading.Thread(target=run_scheduler, daemon=True).start()
+    _sched_thread = threading.Thread(target=run_scheduler, daemon=True)
+    _sched_thread.start()
 
     keepalive: list = []
     last_mtime = -1.0

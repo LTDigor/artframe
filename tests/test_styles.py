@@ -11,8 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import generate  # noqa: E402
-import cli  # noqa: E402
+from artframe import generate  # noqa: E402
+from artframe import cli  # noqa: E402
 
 
 class TestComposePrompt(unittest.TestCase):

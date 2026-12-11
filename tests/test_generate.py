@@ -10,7 +10,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import generate  # noqa: E402
+from artframe import generate  # noqa: E402
 
 
 def png_bytes(size, color=(200, 30, 30)):
@@ -71,7 +71,7 @@ class TestLockAndArchiveIsolation(unittest.TestCase):
     def setUp(self):
         import subprocess
         self.subprocess = subprocess
-        self.gen = str(Path(__file__).resolve().parent.parent / "generate.py")
+        self.gen_cmd = [sys.executable, "-m", "artframe.generate"]
 
     @staticmethod
     def noisy_png(path):
@@ -81,7 +81,9 @@ class TestLockAndArchiveIsolation(unittest.TestCase):
         Image.frombytes("RGB", (64, 64), raw).save(path, "PNG")
 
     def env_for(self, td):
-        return dict(os.environ, ARTFRAME_BASE=td,
+        return dict(os.environ,
+                    PYTHONPATH=str(Path(__file__).resolve().parent.parent),
+                    ARTFRAME_BASE=td,
                     ARTFRAME_FAKE_SOURCE=os.path.join(td, "src.png"))
 
     def test_two_parallel_runs_both_succeed(self):
@@ -91,9 +93,9 @@ class TestLockAndArchiveIsolation(unittest.TestCase):
                 json.dump({"prompt": "x", "model": "",
                            "history_count": 10, "history_max_mb": 512}, f)
             env = self.env_for(td)
-            p1 = self.subprocess.Popen([sys.executable, self.gen], env=env,
+            p1 = self.subprocess.Popen(self.gen_cmd, env=env,
                                        stdout=self.subprocess.PIPE, text=True)
-            p2 = self.subprocess.Popen([sys.executable, self.gen], env=env,
+            p2 = self.subprocess.Popen(self.gen_cmd, env=env,
                                        stdout=self.subprocess.PIPE, text=True)
             self.assertEqual(p1.wait(timeout=120), 0)
             self.assertEqual(p2.wait(timeout=120), 0)
@@ -112,7 +114,7 @@ class TestLockAndArchiveIsolation(unittest.TestCase):
             os.mkdir(hist)
             os.chmod(hist, 0o500)  # r-x: shutil.copy2 упадёт (тесты не от root)
             try:
-                r = self.subprocess.run([sys.executable, self.gen], env=self.env_for(td),
+                r = self.subprocess.run(self.gen_cmd, env=self.env_for(td),
                                         capture_output=True, text=True, timeout=120)
             finally:
                 os.chmod(hist, 0o700)

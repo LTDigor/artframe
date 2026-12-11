@@ -14,3 +14,6 @@ prompts.jsonl
 config.json
 .venv/
 .hermes/
+*.egg-info/
+build/
+dist/

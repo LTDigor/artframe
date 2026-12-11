@@ -25,13 +25,10 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-import generate  # общие пути, pending/, история — не дублируем ради одного вызова
+from artframe import config, generate  # общие пути, pending/, история — не дублируем ради одного вызова
 
 BASE = os.environ.get("ARTFRAME_BASE", "/home/ltdigor/artframe")
 CFG = os.path.join(BASE, "config.json")
-GEN = os.path.join(BASE, "generate.py")
 TICK = float(os.environ.get("ARTFRAME_TICK", "5"))
 RETRY_AFTER_FAILURE = float(os.environ.get("ARTFRAME_RETRY", "60"))
 MIN_INTERVAL_MIN = float(os.environ.get("ARTFRAME_MIN_INTERVAL", "0.5"))
@@ -77,23 +74,44 @@ def prompt_sig(cfg: dict) -> str:
 
 
 def start_generator() -> subprocess.Popen:
-    """Поток опережающей генерации: stdout — нам, stderr — в журнал сервиса как есть."""
-    return subprocess.Popen([sys.executable, GEN, "--stream"],
+    """Поток опережающей генерации: stdout — нам, stderr — в журнал сервиса как есть.
+
+    start_new_session: генератор (и его потомки sd-cli/sd-server) в отдельной
+    группе процессов — при остановке её можно добить целиком через killpg.
+    """
+    return subprocess.Popen(config.gen_command("--stream"),
                             stdout=subprocess.PIPE, stderr=None,
-                            text=True, bufsize=1)
+                            text=True, bufsize=1, start_new_session=True)
 
 
 def stop_generator(proc: subprocess.Popen | None, grace: float = 20.0) -> None:
-    """SIGTERM генератору: его atexit снимет резидентный sd-server, потом добиваем."""
+    """SIGTERM группе процессов генератора; SIGKILL по истечении grace.
+
+    Генератор стартует с start_new_session, поэтому всё его дерево (включая
+    sd-cli/sd-server) — одна группа: на Mac (без systemd cgroup) после закрытия
+    viewer не остаётся осиротевших процессов. atexit генератора (local_gen)
+    успевает штатно снять резидентный сервер при SIGTERM.
+    """
     if proc is None or proc.poll() is not None:
         return
-    proc.terminate()
+
+    def _signal_group(sig) -> None:
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except OSError:  # группа уже мертва / нет прав — бьём сам процесс
+            if proc.poll() is None:
+                (proc.terminate if sig == signal.SIGTERM else proc.kill)()
+
+    _signal_group(signal.SIGTERM)
     t_end = time.time() + grace
     while time.time() < t_end and proc.poll() is None:
         time.sleep(0.2)
     if proc.poll() is None:
-        proc.kill()
-        proc.wait()
+        _signal_group(signal.SIGKILL)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def drain(proc: subprocess.Popen, queue: list) -> int:

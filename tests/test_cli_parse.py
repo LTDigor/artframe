@@ -9,8 +9,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import cli  # noqa: E402
-from cli import parse_every  # noqa: E402
+from artframe import cli  # noqa: E402
+from artframe.cli import parse_every  # noqa: E402
 
 
 class TestParseEvery(unittest.TestCase):

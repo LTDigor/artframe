@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "artframe"
+version = "0.2.0"
+description = "Scheduled AI art kiosk for a small secondary screen: Pollinations API or local stable-diffusion.cpp, with circuit-breaker fallback"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow>=10.0",
+    "PySDL2>=0.9.16",
+]
+
+[project.scripts]
+artframe = "artframe.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["artframe*"]
+
+[tool.setuptools.package-data]
+artframe = ["templates/*"]
