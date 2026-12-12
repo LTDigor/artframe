@@ -185,7 +185,7 @@ do not tweak steps/CFG):
 | profile | weights (download manually) | notes |
 |---|---|---|
 | `qwen-image-2.1-turbo` (default) | `qwen-image-2.1-turbo-Q4_K_M.gguf`, `qwen3vl-8b-q4_k_xl.gguf`, `qwen-image-2.1-vae.safetensors` | 8 steps, CFG 1.0, `--sigmas qwen-image-2.1-turbo` |
-| `sdxl-lightning-4step` | [`sdxl_lightning_4step.safetensors`](https://huggingface.co/ByteDance/SDXL-Lightning) (~6.9 GB) | 4 steps, CFG 0, euler |
+| `sdxl-lightning-4step` | [`sdxl_lightning_4step.safetensors`](https://huggingface.co/ByteDance/SDXL-Lightning) (~6.9 GB) | 4 steps, CFG 1 (sd.cpp: CFG 0 = unconditional!), euler + sgm_uniform |
 
 Each profile has its own weights directory (`local_model_dirs` in config);
 `--model-dir` writes to the currently selected `--local-model`. Switching models

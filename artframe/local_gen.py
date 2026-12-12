@@ -49,8 +49,7 @@ LOCAL_TIMEOUT = 1800   # 30 мин hard limit: CPU-режим может быт�
 
 # Точные параметры дистиллятов — НЕ менять (сломанные картинки при других настройках).
 # Qwen: 8 шагов, CFG 1.0, --sigmas qwen-image-2.1-turbo, euler.
-# SDXL-Lightning: 4 шага, CFG 0, euler; флаги сверены с живой сборкой
-# sd.cpp master-1218 на сервере (-m для полной модели, schedule не нужен).
+# SDXL-Lightning: 4 шага, CFG 1 (см. комментарий профиля про cfg=0), euler + sgm_uniform.
 MODEL_PROFILES = {
     "qwen-image-2.1-turbo": {
         "model_flags": [
@@ -64,12 +63,16 @@ MODEL_PROFILES = {
         "gen_w": 960, "gen_h": 640,   # 3:2, pipeline.cover дожмёт до экрана
     },
     "sdxl-lightning-4step": {
-        # флаги сверены с реальной сборкой sd.cpp master-1218 (сервер):
-        # полная модель — "-m/--model" (НЕ --ckpt); флага --schedule нет —
-        # sd.cpp сам ставит SGM-uniform для SDXL.
+        # Флаги сверены экспериментально на сервере (sd.cpp master-1218, Radeon 890M):
+        #  - полная модель — "-m/--model" (НЕ --ckpt);
+        #  - расписание — "--scheduler sgm_uniform" (Lightning дистиллирован под него);
+        #  - ВАЖНО: cfg-scale 0 НЕЛЬЗЯ — sd.cpp считает uncond + cfg*(cond-uncond)
+        #    без special-case, поэтому при cfg=0 получается ЧИСТО безусловная
+        #    генерация (красивая, но игнорирует промпт). cfg=1 = чистый cond.
         "model_flags": [("-m", "sdxl_lightning_4step.safetensors")],
-        "args": ["--steps", "4", "--cfg-scale", "0", "--sampling-method", "euler"],
-        "request": {"steps": 4, "cfg_scale": 0.0, "sampler_name": "Euler"},
+        "args": ["--steps", "4", "--cfg-scale", "1",
+                 "--sampling-method", "euler", "--scheduler", "sgm_uniform"],
+        "request": {"steps": 4, "cfg_scale": 1.0, "sampler_name": "Euler"},
         "gen_w": 1216, "gen_h": 832,   # SDXL-бакет ~3:2
     },
 }

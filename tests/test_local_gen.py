@@ -88,8 +88,9 @@ class TestModelProfiles(unittest.TestCase):
         joined = " ".join(cmd)
         self.assertIn("-m /m/sdxl_lightning_4step.safetensors", joined)
         self.assertIn("--steps 4", joined)
-        self.assertIn("--cfg-scale 0", joined)
+        self.assertIn("--cfg-scale 1", joined)   # cfg=0 в sd.cpp = безусловная генерация!
         self.assertIn("--sampling-method euler", joined)
+        self.assertIn("--scheduler sgm_uniform", joined)
         self.assertEqual(cmd[-6:], ["--seed", "7", "-p", "cat", "-o", "/o.png"])
 
 
