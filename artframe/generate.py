@@ -3,11 +3,12 @@
 
 Два режима запуска:
   generate.py                 — один цикл: provider -> cover 480x320 -> current.jpg + history/
-  generate.py --stream [--max N] — пачка вперёд: держим в pending/ не больше
-                                images_per_batch (дефолт 10) готовых картинок,
-                                а scheduler.py показывает их по интервалу. Так
-                                модель грузится один раз на всю пачку, а не на
-                                каждую картинку, и экран не ждёт генерацию.
+  generate.py --stream [--max N] — пачка вперёд: генерируем залпом
+                                images_per_batch (дефолт 10) картинок в pending/,
+                                scheduler.py показывает их по интервалу; когда
+                                запас доедает до refill_at(batch) — догенерируем
+                                новую пачку. Модель грузится один раз, GPU
+                                работает редкими залпами, экран не ждёт генерацию.
 
 Провайдеры (config.json "provider"):
   auto         - Pollinations через circuit breaker (breaker.json); OPEN или
@@ -119,6 +120,16 @@ def batch_size(cfg: dict) -> int:
     except (TypeError, ValueError):
         return DEFAULT_BATCH
     return min(max(n, 1), MAX_BATCH)
+
+
+def refill_at(batch: int) -> int:
+    """Порог дозаправки: при каком остатке запаса начинать новую пачку.
+
+    Схема пользователя (2026-12-12): «сгенерили 40 — 35 показали — сгенерили
+    ещё 40», т.е. ~7/8 пачки показано. Так GPU работает редкими залпами,
+    а резидентный sd-server держит веса загруженными между пачками.
+    """
+    return max(1, batch // 8)
 
 
 def normalize_groups(cfg: dict) -> list[list[str]]:
@@ -518,10 +529,12 @@ def avg(values: list[float]) -> float | None:
 
 
 def run_stream(max_images: int = 0) -> int:
-    """Поток опережающей генерации: держим в запасе images_per_batch картинок.
+    """Поток опережающей генерации: пачка images_per_batch картинок вперёд.
 
-    Модель не перезагружается между картинками пачки (резидентный sd-server),
-    при переполнении запаса поток просто спит, не трогая ни GPU, ни модель.
+    Режим пачками (гистерезис): генерируем залпом до полной пачки, потом спим,
+    пока scheduler показывает картинки (GPU не трогаем); когда запас доедает до
+    refill_at(batch) — снова догенерируем пачку. Резидентный sd-server живёт
+    всё это время — веса грузятся один раз, а не на каждую пачку.
     Картинки складываются в pending/, показывает их scheduler.py.
     """
     lock = acquire_stream_lock()
@@ -530,6 +543,7 @@ def run_stream(max_images: int = 0) -> int:
         return 1
     started = time.time()
     made, times, last_err = 0, [], None
+    waiting = False  # пачка готова — ждём показа, ни GPU, ни модель не трогаем
     while not max_images or made < max_images:
         try:
             cfg = load_cfg()
@@ -540,8 +554,19 @@ def run_stream(max_images: int = 0) -> int:
             time.sleep(CONFIG_RETRY)
             continue
         n = batch_size(cfg)
-        if len(pending_files()) >= n:
-            time.sleep(IDLE_TICK)  # модель и сервер не трогаем — в этом весь смысл
+        depth = len(pending_files())
+        if waiting:
+            # refill_at(1) == 1 == n: при полной пачке не выходим (иначе лог-флаппинг)
+            if depth > refill_at(n) or depth >= n:
+                time.sleep(IDLE_TICK)  # ожидание между пачками — спим
+                continue
+            waiting = False
+            print(f"stream: запас {depth} — догенерируем пачку до {n}", flush=True)
+        if depth >= n:
+            waiting = True
+            print(f"stream: пачка {n} готова, ждём показа "
+                  f"(дозаправка при запасе <= {refill_at(n)})", flush=True)
+            time.sleep(IDLE_TICK)
             continue
         t0 = time.time()
         try:

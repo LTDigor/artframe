@@ -235,6 +235,43 @@ class TestStream(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("уже работает", r.stderr)
 
+    def test_refill_at(self):
+        self.assertEqual(generate.refill_at(40), 5)   # схема пользователя: 35 из 40 показали
+        self.assertEqual(generate.refill_at(10), 1)
+        self.assertEqual(generate.refill_at(8), 1)
+        self.assertEqual(generate.refill_at(50), 6)
+        self.assertEqual(generate.refill_at(1), 1)
+
+    def test_burst_refill_hysteresis(self):
+        # пачка-режим: сгенерили 8 залпом, ждём показа (GPU не трогаем),
+        # при остатке <= refill_at(8)=1 — снова догенерируем до 8.
+        sb = Sandbox({"images_per_batch": 8})
+        self.addCleanup(sb.close)
+        proc = subprocess.Popen([*GEN_CMD, "--stream"], env=sb.env(),
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        deadline = time.time() + 60
+        while time.time() < deadline and len(sb.pending()) < 8:
+            time.sleep(0.2)
+        self.assertEqual(len(sb.pending()), 8, "начальная пачка не сгенерилась")
+        # «показали» 3 — режим одной-замены-за-показ здесь был бы виден сразу
+        for name in sb.pending()[:3]:
+            os.remove(os.path.join(sb.td, "pending", name))
+        time.sleep(2.0)
+        self.assertEqual(len(sb.pending()), 5, "в ожидании запас не пополняется")
+        # доели до порога дозаправки — снова пачка
+        for name in sb.pending()[:4]:
+            os.remove(os.path.join(sb.td, "pending", name))
+        deadline = time.time() + 60
+        while time.time() < deadline and len(sb.pending()) < 8:
+            time.sleep(0.2)
+        self.assertEqual(len(sb.pending()), 8, "пачка не догенерилась после порога")
+        proc.terminate()
+        out, _ = proc.communicate(timeout=30)
+        self.assertIn("пачка 8 готова", out)
+        self.assertIn("догенерируем", out)
+
 
 class TestSchedulerProtocol(unittest.TestCase):
     def sandbox(self, cfg: dict, stub_limit: str = "5"):

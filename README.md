@@ -111,10 +111,12 @@ chosen base, N random style modifiers from `style_pool` are appended every cycle
 стиль-модификаторов из `style_pool` (`--styles-per-image` — регулятор: больше
 модификаторов = безумнее микс).
 
-Generation also runs ahead of the display: the stream generator keeps
-`images_per_batch` finished images waiting in `pending/`, and the scheduler shows
-one per `interval_minutes`. In `local_mode: server` the model loads once per batch
-instead of once per image; an idle generator touches neither GPU nor model. Any
+Generation runs ahead of the display in bursts: the stream generator fills
+`pending/` with `images_per_batch` finished images, then idles without touching
+the GPU while the scheduler shows one per `interval_minutes`; when the stock
+drops to ~1/8 of the batch (5 left of 40), it generates the next burst. In
+`local_mode: server` the sd-server stays resident across bursts — the model
+loads once, not per burst or per image. Any
 prompt-related change (`prompt`, `prompts`, `prompt_groups`, `style_pool`,
 `model`, `provider`, `local_mode`, `local_model`) throws the queued batch away, so
 a new theme never waits behind old pictures. Batch size, pending depth and the
@@ -122,10 +124,12 @@ measured time per image are in `artframe status` (`stats.json`). Weights stay
 resident by design (`--weight-residency-ttl -1`); to give the memory back, stop
 the service.
 
-Генерация бежит вперёд показа: поток держит в `pending/` готовую пачку
-`images_per_batch`, а scheduler показывает по одной картинке за
-`interval_minutes`. В режиме `local_mode: server` модель грузится один раз на
-пачку, а не на каждую картинку; в ожидании поток не трогает ни GPU, ни модель.
+Генерация бежит вперёд показа пачками: поток залпом наполняет `pending/`
+до `images_per_batch` картинок, затем спит, не трогая GPU, пока scheduler
+показывает по одной за `interval_minutes`; когда запас доедает до ~1/8 пачки
+(из 40 осталось 5), догенерирует следующую пачку. В режиме `local_mode: server`
+sd-server живёт между пачками — модель грузится один раз, а не на пачку или
+картинку.
 Любая правка промпт-настроек (`prompt`, `prompts`, `prompt_groups`, `style_pool`,
 `model`, `provider`, `local_mode`, `local_model`) выбрасывает накопленное — новая
 тема не ждёт очереди старых картинок. Размер пачки, глубина `pending/` и замер
