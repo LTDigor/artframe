@@ -86,8 +86,10 @@ class TestModelProfiles(unittest.TestCase):
         p = local_gen.MODEL_PROFILES["sdxl-lightning-4step"]
         cmd = local_gen.build_sd_command("/bin/sd-cli", "/m", p, "cat", "/o.png", 7)
         joined = " ".join(cmd)
-        self.assertIn("--ckpt /m/sdxl_lightning_4step.safetensors", joined)
+        self.assertIn("-m /m/sdxl_lightning_4step.safetensors", joined)
         self.assertIn("--steps 4", joined)
+        self.assertIn("--cfg-scale 0", joined)
+        self.assertIn("--sampling-method euler", joined)
         self.assertEqual(cmd[-6:], ["--seed", "7", "-p", "cat", "-o", "/o.png"])
 
 

@@ -49,9 +49,8 @@ LOCAL_TIMEOUT = 1800   # 30 мин hard limit: CPU-режим может быт�
 
 # Точные параметры дистиллятов — НЕ менять (сломанные картинки при других настройках).
 # Qwen: 8 шагов, CFG 1.0, --sigmas qwen-image-2.1-turbo, euler.
-# SDXL-Lightning: 4 шага, CFG 0, euler + sgm_uniform (trailing timesteps).
-# Флаги Lightning сверить с docs/sdxl_lightning.md в leejet/stable-diffusion.cpp
-# перед первым запуском на сервере (задача 7.4) — имена опций sd.cpp могут отличаться.
+# SDXL-Lightning: 4 шага, CFG 0, euler; флаги сверены с живой сборкой
+# sd.cpp master-1218 на сервере (-m для полной модели, schedule не нужен).
 MODEL_PROFILES = {
     "qwen-image-2.1-turbo": {
         "model_flags": [
@@ -65,9 +64,11 @@ MODEL_PROFILES = {
         "gen_w": 960, "gen_h": 640,   # 3:2, pipeline.cover дожмёт до экрана
     },
     "sdxl-lightning-4step": {
-        "model_flags": [("--ckpt", "sdxl_lightning_4step.safetensors")],
-        "args": ["--steps", "4", "--cfg-scale", "0",
-                 "--sampling-method", "euler", "--schedule", "sgm_uniform"],
+        # флаги сверены с реальной сборкой sd.cpp master-1218 (сервер):
+        # полная модель — "-m/--model" (НЕ --ckpt); флага --schedule нет —
+        # sd.cpp сам ставит SGM-uniform для SDXL.
+        "model_flags": [("-m", "sdxl_lightning_4step.safetensors")],
+        "args": ["--steps", "4", "--cfg-scale", "0", "--sampling-method", "euler"],
         "request": {"steps": 4, "cfg_scale": 0.0, "sampler_name": "Euler"},
         "gen_w": 1216, "gen_h": 832,   # SDXL-бакет ~3:2
     },
