@@ -133,27 +133,49 @@ def stop_generator(proc: subprocess.Popen | None, grace: float = 20.0) -> None:
         pass
 
 
+_drain_bufs: dict = {}  # pid генератора -> недочитанный хвост его stdout (байты)
+
+
 def drain(proc: subprocess.Popen, queue: list) -> int:
     """Собрать готовые картинки из stdout генератора; чужие строки — в журнал.
 
-    readline после select не блокируется; возвращаем число новых файлов в очереди.
+    Читаем БАЙТЫ через os.read и режем строки сами: select+readline по
+    текстовому потоку оставляли последнюю строку чанка застрявшей во внутреннем
+    буфере TextIOWrapper (select следит за fd, а байты уже в Python) — в проде
+    так терялась строка «пачка готова» вплоть до следующего всплеска вывода.
+    Недочитанный хвост живёт в _drain_bufs[pid] до следующего тика.
     """
     out = proc.stdout
     if not out:
         return 0
-    added = 0
-    while select.select([out], [], [], 0)[0]:
-        line = out.readline()
-        if not line:  # pipe закрыт: процесс умер — разберёмся по poll() на этом тике
+    buf = _drain_bufs.setdefault(proc.pid, bytearray())
+    fd = out.fileno()
+    eof = False
+    while True:
+        try:
+            if not select.select([fd], [], [], 0)[0]:
+                break
+            chunk = os.read(fd, 65536)
+        except OSError:
             break
-        line = line.rstrip("\n")
+        if not chunk:  # pipe закрыт: процесс умер — разберёмся по poll() на этом тике
+            eof = True
+            break
+        buf.extend(chunk)
+    added = 0
+    while (nl := buf.find(b"\n")) >= 0:
+        line = bytes(buf[:nl]).decode("utf-8", "replace").rstrip("\r")
+        del buf[:nl + 1]
         if not line.startswith(IMAGE_PREFIX):
-            print(f"[gen] {line}", flush=True)
+            if line:
+                print(f"[gen] {line}", flush=True)
             continue
         path = line[len(IMAGE_PREFIX):].split("\t", 1)[0].strip()
         if path and os.path.isfile(path) and path not in queue:
             queue.append(path)
             added += 1
+    if eof:
+        _drain_bufs.pop(proc.pid, None)  # pid может переиспользоваться — хвост не оставляем
     return added
 
 

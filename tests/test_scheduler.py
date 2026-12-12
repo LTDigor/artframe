@@ -84,6 +84,25 @@ class TestScheduler(unittest.TestCase):
         self.assertIn("stub generated", out)
         self.assertNotIn("экран выключен", out)
 
+    def test_drain_logs_line_that_follows_protocol_line(self):
+        # Строка, пришедшая в pipe ОДНИМ чанком с #IMAGE, должна попасть в журнал
+        # сразу: select+readline по текстовому потоку оставляли её застрявшей во
+        # внутреннем буфере TextIOWrapper (fd пуст, select молчит) — в проде так
+        # потерялась строка «пачка готова» до следующего всплеска вывода.
+        stub = (
+            "import os, sys, time\n"
+            "base = os.environ['ARTFRAME_BASE']\n"
+            "pend = os.path.join(base, 'pending')\n"
+            "os.makedirs(pend, exist_ok=True)\n"
+            "path = os.path.join(pend, 'img_tail.jpg')\n"
+            "open(path, 'wb').write(b'x')\n"
+            "sys.stdout.write('#IMAGE\\t' + path + '\\t1/5\\nTAIL_MARK batch ready\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(60)\n"
+        )
+        out = run_briefly({"interval_minutes": 60, "prompt": "x"}, 4.0, stub)
+        self.assertIn("TAIL_MARK batch ready", out)
+
     def test_hot_reload_on_config_change(self):
         with tempfile.TemporaryDirectory() as td:
             cfg_path = os.path.join(td, "config.json")
