@@ -86,10 +86,17 @@ def start_generator() -> subprocess.Popen:
 
     start_new_session: генератор (и его потомки sd-cli/sd-server) в отдельной
     группе процессов — при остановке её можно добить целиком через killpg.
+    pid пишем в generate.stream.pid — для takeover следующим инстансом.
     """
-    return subprocess.Popen(config.gen_command("--stream"),
+    proc = subprocess.Popen(config.gen_command("--stream"),
                             stdout=subprocess.PIPE, stderr=None,
                             text=True, bufsize=1, start_new_session=True)
+    try:
+        with open(os.path.join(BASE, STREAM_PID_FILE), "w") as f:
+            f.write(str(proc.pid))
+    except OSError:
+        pass
+    return proc
 
 
 def stop_generator(proc: subprocess.Popen | None, grace: float = 20.0) -> None:
@@ -120,6 +127,10 @@ def stop_generator(proc: subprocess.Popen | None, grace: float = 20.0) -> None:
             proc.wait(timeout=5)
         except Exception:
             pass
+    try:
+        os.unlink(os.path.join(BASE, STREAM_PID_FILE))
+    except OSError:
+        pass
 
 
 def drain(proc: subprocess.Popen, queue: list) -> int:
@@ -203,18 +214,102 @@ def describe(cfg: dict) -> str:
 
 
 _lock_fd = None  # живёт до конца процесса: иначе flock снимется сборкой мусора
+PID_FILE = "scheduler.pid"
+STREAM_PID_FILE = "generate.stream.pid"
+# маркеры «свой процесс» для takeover: защита от pid reuse и чужих процессов
+SCHED_MARKERS = ("artframe.scheduler", "artframe/scheduler.py")
+GEN_MARKERS = ("artframe.generate", "artframe/generate.py")
+
+
+def _proc_cmdline(pid: int) -> str:
+    """cmdline живого процесса ('' если мёртв/нет доступа). Linux: /proc, mac: ps."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        pass
+    try:
+        r = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _kill_group(pid: int, markers: tuple, grace: float = 25.0) -> bool:
+    """SIGTERM группе процессов pid (своя cascade остановит потомков), SIGKILL
+    по истечении grace. False — pid мёртв или чужой (маркеры не совпали)."""
+    cmd = _proc_cmdline(pid)
+    if not cmd or not any(m in cmd for m in markers):
+        return False
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return False
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    t_end = time.time() + grace
+    while time.time() < t_end:
+        if not _proc_cmdline(pid):
+            return True
+        time.sleep(0.5)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+    return True
+
+
+def _read_pid(name: str):
+    try:
+        with open(os.path.join(BASE, name)) as f:
+            pid = int(f.read().strip())
+        return pid if pid > 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _takeover_previous() -> None:
+    """Остановить предыдущий scheduler и его генератор перед захватом lock'а.
+
+    Зачем: PAMName=login + `exec weston` в юните leak'ят login-сессию — при
+    `systemctl restart` systemd убивает только weston, а scheduler/generator
+    остаются в scope старой сессии живыми (field-hit 2026-12-12: старые pid жили
+    после рестарта и держали lock). Новый инстанс побеждает: TERM группе
+    старого scheduler'а (его finally гасит генератор и sd-server), затем
+    fallback по generate.stream.pid на случай SIGKILL (finally не выполнился).
+    """
+    old = _read_pid(PID_FILE)
+    if old and old != os.getpid():
+        print(f"[scheduler] takeover: останавливаю предыдущий scheduler pid={old}",
+              flush=True)
+        _kill_group(old, SCHED_MARKERS, grace=25.0)
+    stream = _read_pid(STREAM_PID_FILE)
+    if stream and stream != os.getpid():
+        _kill_group(stream, GEN_MARKERS, grace=20.0)
 
 
 def acquire_singleton_lock() -> bool:
-    """Один scheduler на ARTFRAME_HOME: два `artframe run` не должны драться."""
+    """Один scheduler на ARTFRAME_HOME; lock занят — takeover предыдущего."""
     global _lock_fd
     fd = open(os.path.join(BASE, "scheduler.lock"), "w")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        fd.close()
-        return False
+        _takeover_previous()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fd.close()
+            return False
     _lock_fd = fd
+    try:
+        with open(os.path.join(BASE, PID_FILE), "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
     return True
 
 
@@ -223,7 +318,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, _on_signal)
     config.ensure()
     if not acquire_singleton_lock():
-        print("[scheduler] другой scheduler уже работает для этого ARTFRAME_HOME — выхожу",
+        print("[scheduler] не смог перехватить lock у работающего scheduler — выхожу",
               flush=True)
         return 0
     try:
@@ -300,6 +395,10 @@ def main() -> int:
                 break
     finally:
         stop_generator(gen)
+        try:
+            os.unlink(os.path.join(BASE, PID_FILE))
+        except OSError:
+            pass
         print("[scheduler] stopped", flush=True)
     return 0
 
