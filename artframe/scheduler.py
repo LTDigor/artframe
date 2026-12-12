@@ -12,6 +12,11 @@
   Интервал и лимиты истории запас не трогают.
 - Hot reload config.json по mtime (тик ARTFRAME_TICK, default 5с): `artframe set`
   применяется сам, без рестартов сервиса.
+- Выключение панели кнопкой не рвёт DP-линию (DRM status остаётся connected),
+  поэтому питание экрана опрашивается через DDC/CI (monitors.screen_power,
+  VCP D6, раз в ARTFRAME_SCREEN_POLL=15с): «off» — генератор останавливается
+  (GPU и память свободны), показ паузится; «on» — всё стартует обратно.
+  Нет ddcutil/прав/не Linux — поведение прежнее (ничего не паузится).
 - Запас переживает рестарт сервиса: свежие pending/ подхватываются, устаревшие
   (старше batch*interval) удаляются.
 - app.py держит нас сабпроцессом — крах генерации не роняет картинку на экране;
@@ -26,13 +31,14 @@ import subprocess
 import sys
 import time
 
-from artframe import config, generate  # общие пути, pending/, история — не дублируем ради одного вызова
+from artframe import config, generate, monitors  # общие пути, pending/, история — не дублируем ради одного вызова
 
 BASE = config.home()
 CFG = os.path.join(BASE, "config.json")
 TICK = float(os.environ.get("ARTFRAME_TICK", "5"))
 RETRY_AFTER_FAILURE = float(os.environ.get("ARTFRAME_RETRY", "60"))
 MIN_INTERVAL_MIN = float(os.environ.get("ARTFRAME_MIN_INTERVAL", "0.5"))
+SCREEN_POLL = float(os.environ.get("ARTFRAME_SCREEN_POLL", "15"))
 IMAGE_PREFIX = "#IMAGE\t"
 # изменения этих ключей делают уже сгенерированную пачку неактуальной
 PROMPT_KEYS = ("prompt", "prompts", "prompt_groups", "style_pool",
@@ -229,18 +235,42 @@ def main() -> int:
     sig = prompt_sig(cfg)
     queue: list = []
     print(f"[scheduler] start: {describe(cfg)}, запас {adopt(cfg, queue)}", flush=True)
-    gen = start_generator()
-    next_display = 0.0  # monotonic: первая готовая картинка — сразу
+    gen = None            # стартует лениво: не поднимаем генератор при выключенном экране
+    screen_off = False    # панель погашена кнопкой (DDC/CI) — пауза генерации и показа
+    next_power_check = 0.0  # monotonic: первая проверка питания — сразу
+    next_display = 0.0    # monotonic: первая готовая картинка — сразу
     try:
         while not _stop:
-            if gen.poll() is not None:
+            # Фактическое питание панели: выключение кнопкой не рвёт DP-линию,
+            # DRM-статус остаётся connected — видно только через DDC/CI (VCP D6).
+            # None («не удалось определить») трактуем как «включён» — прежнее поведение.
+            if time.monotonic() >= next_power_check:
+                next_power_check = time.monotonic() + SCREEN_POLL
+                power = monitors.screen_power(str(cfg.get("monitor") or ""))
+                if power == "off" and not screen_off:
+                    screen_off = True
+                    stop_generator(gen)
+                    gen = None
+                    print("[scheduler] экран выключен (DDC) — генерация на паузе",
+                          flush=True)
+                elif power == "on" and screen_off:
+                    screen_off = False
+                    next_display = 0.0  # показать сразу, не ждать старого графика
+                    print("[scheduler] экран включён (DDC) — продолжаем", flush=True)
+
+            if gen is None:
+                if not screen_off:
+                    gen = start_generator()
+            elif gen.poll() is not None:
                 drain(gen, queue)  # дочитать хвост, чтобы не потерять готовые файлы
                 print(f"[scheduler] generator exited rc={gen.returncode}, "
                       f"restart in {RETRY_AFTER_FAILURE:.0f}s", flush=True)
                 if not sleep_or_stop(RETRY_AFTER_FAILURE):
                     break
-                gen = start_generator()
-            drain(gen, queue)
+                gen = None  # перезапустится ленивым стартом на следующем тике
+                continue
+            if gen is not None:
+                drain(gen, queue)
 
             try:
                 mtime = os.stat(CFG).st_mtime
@@ -262,7 +292,7 @@ def main() -> int:
                 print(f"[scheduler] config reloaded: {describe(cfg)}"
                       f"{f', запас сброшен ({flushed})' if flushed else ''}", flush=True)
 
-            if queue and time.monotonic() >= next_display:
+            if queue and not screen_off and time.monotonic() >= next_display:
                 path = queue.pop(0)
                 show(path, cfg)
                 next_display = time.monotonic() + clamp_interval(cfg["interval_minutes"]) * 60

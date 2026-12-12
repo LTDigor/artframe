@@ -15,7 +15,8 @@ STUB_OK = "print('stub generated', flush=True)\n"
 STUB_FAIL = "import sys; print('stub fail', flush=True); sys.exit(1)\n"
 
 
-def run_briefly(cfg: dict, seconds: float, stub_body: str) -> str:
+def run_briefly(cfg: dict, seconds: float, stub_body: str,
+                extra_env: dict | None = None) -> str:
     """Запускает scheduler.py со stub-generate.py в песочнице, возвращает вывод."""
     with tempfile.TemporaryDirectory() as td:
         with open(os.path.join(td, "config.json"), "w") as f:
@@ -33,6 +34,7 @@ def run_briefly(cfg: dict, seconds: float, stub_body: str) -> str:
             ARTFRAME_MIN_INTERVAL="0.01",
         )
         env.pop("ARTFRAME_HOME", None)
+        env.update(extra_env or {})
         proc = subprocess.Popen(
             SCHED_CMD,
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -64,6 +66,23 @@ class TestScheduler(unittest.TestCase):
         # интервал 60 мин, stub падает, ARTFRAME_RETRY=1 -> >=2 попыток за 3 с
         out = run_briefly({"interval_minutes": 60, "prompt": "x"}, 3.0, STUB_FAIL)
         self.assertGreaterEqual(out.count("stub fail"), 2)
+
+    def test_screen_off_pauses_generation(self):
+        # DDC-хук: экран «выключен» — генератор вообще не стартует
+        out = run_briefly({"interval_minutes": 60, "prompt": "x", "monitor": "DP-2"},
+                          2.0, STUB_OK,
+                          extra_env={"ARTFRAME_SCREEN_POWER": "off",
+                                     "ARTFRAME_SCREEN_POLL": "0.3"})
+        self.assertIn("экран выключен", out)
+        self.assertNotIn("stub generated", out)
+
+    def test_screen_on_generates_as_usual(self):
+        out = run_briefly({"interval_minutes": 60, "prompt": "x", "monitor": "DP-2"},
+                          1.5, STUB_OK,
+                          extra_env={"ARTFRAME_SCREEN_POWER": "on",
+                                     "ARTFRAME_SCREEN_POLL": "0.3"})
+        self.assertIn("stub generated", out)
+        self.assertNotIn("экран выключен", out)
 
     def test_hot_reload_on_config_change(self):
         with tempfile.TemporaryDirectory() as td:
