@@ -46,6 +46,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -593,6 +594,15 @@ def run_stream(max_images: int = 0) -> int:
     return 0
 
 
+def _install_term_handler() -> None:
+    """SIGTERM -> SystemExit: atexit (teardown sd-server в local_gen) успевает
+    отработать. Дефолтный TERM убивает процесс мгновенно, и sd-server остаётся
+    сиротой с загруженными весами (~10 ГБ RAM; field-hit 2026-12-12)."""
+    def _on_term(signum, frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, _on_term)
+
+
 def acquire_stream_lock(path: str | None = None):
     """Неблокирующий lock на поток: второй генератор (например осиротевший
     scheduler после рестарта сервиса) не должен гнать вторую пачку параллельно."""
@@ -653,6 +663,7 @@ def main(argv: list | None = None) -> int:
                          f"(0 = бессрочно)")
     a = ap.parse_args(sys.argv[1:] if argv is None else argv)
     config.ensure()
+    _install_term_handler()  # оба режима: TERM от scheduler/killpg не должен ронять sd-server сиротой
     if a.stream:
         return run_stream(max(0, a.max))
     return run_once()

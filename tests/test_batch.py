@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -271,6 +272,36 @@ class TestStream(unittest.TestCase):
         out, _ = proc.communicate(timeout=30)
         self.assertIn("пачка 8 готова", out)
         self.assertIn("догенерируем", out)
+
+    def test_sigterm_runs_atexit(self):
+        # Дефолтный SIGTERM убивает поток мгновенно, atexit НЕ выполняется —
+        # sd-server остаётся сиротой с загруженными весами (field-hit 2026-12-12:
+        # после takeover сиротский sd-server PPid=1). Хендлер переводит TERM
+        # в SystemExit, чтобы teardown local_gen успел отработать.
+        body = (
+            "import atexit, os, sys, time\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from artframe import generate\n"
+            "atexit.register(lambda: open(os.path.join("
+            "os.environ['ARTFRAME_BASE'], 'atexit.ran'), 'w').close())\n"
+            "generate._install_term_handler()\n"
+            "time.sleep(60)\n"
+        )
+        sb = Sandbox({"images_per_batch": 2})
+        self.addCleanup(sb.close)
+        proc = subprocess.Popen([sys.executable, "-c", body], env=sb.env(),
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(1.5)
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        self.assertEqual(rc, 143)
+        self.assertTrue(os.path.exists(os.path.join(sb.td, "atexit.ran")),
+                        "atexit не выполнился — sd-server остался бы сиротой")
 
 
 class TestSchedulerProtocol(unittest.TestCase):
